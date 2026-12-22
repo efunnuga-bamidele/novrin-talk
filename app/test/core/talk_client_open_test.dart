@@ -121,4 +121,33 @@ void main() {
       await expectWorking(next);
     });
   });
+
+  group('after an error the store can be opened:', () {
+    test('another process had it', () async {
+      final lock = StoreLock.tryAcquire('${dir.path}/talk.db.lock')!;
+      await expectLater(open(), throwsA(isA<StoreInUse>()));
+      lock.release();
+      expectUnlocked();
+      await expectWorking(await open());
+    });
+
+    test('the keystore did not work', () async {
+      await expectLater(
+        open(using: FailingKeyProvider(const KeystoreUnavailable())),
+        throwsA(isA<KeystoreUnavailable>()),
+      );
+      expectUnlocked();
+      await expectWorking(await open());
+    });
+
+    test('the key was missing', () async {
+      await (await open()).dispose();
+      await expectLater(
+        open(using: FailingKeyProvider(const StoreKeyMissing())),
+        throwsA(isA<StoreKeyMissing>()),
+      );
+      expectUnlocked();
+      await expectWorking(await open());
+    });
+  });
 }
