@@ -1,0 +1,14 @@
+# Novrin Talk: ban an address for an hour after 10 refused sign-ins in 10 minutes, on the Talk port only.
+# Private addresses are never banned: with NAT loopback every device at home shows up as the router.
+# Synapse's own limits still apply to them. A missing log must not stop fail2ban's other jails.
+[novrin-talk]
+enabled = true
+backend = auto
+filter = novrin-talk
+logpath = /var/log/caddy/novrin-talk-login.log
+skip_if_nologs = true
+port = 8443
+maxretry = 10
+findtime = 10m
+bantime = 1h
+ignoreip = 127.0.0.0/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10

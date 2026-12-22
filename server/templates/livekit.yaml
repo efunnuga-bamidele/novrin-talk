@@ -1,0 +1,18 @@
+# Novrin Talk: LiveKit. Written by install.sh. The key is in /secrets/livekit.keys.
+port: @LIVEKIT_PORT@
+bind_addresses: ["@LIVEKIT_BIND@"]
+key_file: /secrets/livekit.keys
+logging: { level: warn }
+rtc:
+  # One port each instead of a range. Clients behind mobile networks connect out to them.
+  tcp_port: 7881
+  udp_port: 7882
+  # The router's public address (asked by STUN when LiveKit starts), plus the LAN one for calls at home.
+  use_external_ip: @EXTERNAL_IP@
+  advertise_internal_ip: true
+  skip_external_ip_validation: true
+room:
+  # Rooms are made by lk-jwt-service, never by a client's token.
+  auto_create: false
+  max_participants: 32
+turn: { enabled: false }

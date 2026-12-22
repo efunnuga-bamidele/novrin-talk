@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""The whole rendered server in rootless containers, used through its public port like a phone would.
+
+Needs podman, openssl and curl. Everything is named novrin-talk-test-* on 127.0.0.1 and removed at the end.
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SERVER = Path(__file__).resolve().parents[1]
+NAME, P = "talk.example.org", "novrin-talk-test"
+PUBLIC, LAN, SYNAPSE = 18443, 18444, 13940
+CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424"
+PARTS = ("postgres", "synapse", "livekit", "lkjwt", "caddy")
+JPEG = os.urandom(200_000)
+
+
+def run(*args, **kw):
+    must = kw.pop("check", True)
+    done = subprocess.run([str(a) for a in args], text=True, capture_output=True, **kw)
+    if must and done.returncode:
+        raise SystemExit(f"FAIL: {' '.join(map(str, args[:4]))}: {done.stderr.strip()[-600:]}")
+    return done
+
+
+def check(ok, text, detail=""):
+    if not ok:
+        raise SystemExit(f"FAIL: {text} {detail}")
+    print(f"ok: {text}", flush=True)
+
+
+def curl(path, *args, port=PUBLIC, sni=NAME, host=None, data=None, token=None):
+    """(status, body) through Caddy. sni is the name asked for in TLS; '' asks for the bare address."""
+    where = f"https://{sni}:{port}{path}" if sni else f"https://127.0.0.1:{port}{path}"
+    cmd = ["curl", "-sk", "--path-as-is", "--max-time", "30", "-w", "\n%{http_code}", *args, where]
+    if sni:
+        cmd += ["--resolve", f"{sni}:{port}:127.0.0.1"]
+    cmd += ["-H", f"Host: {host or NAME}"]
+    if token:
+        cmd += ["-H", f"Authorization: Bearer {token}"]
+    if data is not None:
+        cmd += ["-H", "Content-Type: application/json", "--data-binary", json.dumps(data)]
+    out = subprocess.run(cmd, capture_output=True).stdout.decode("latin-1")
+    body, _, status = out.rpartition("\n")
+    return int(status), body
+
+
+class Stack:
+    def __init__(self, base):
+        self.base = base
+        self.state, self.conf = base / "state", base / "conf"
+        run(SERVER / "render.py", "--server-name", NAME, "--secrets", self.state / "secrets", "--out", base / "out",
+            *(a for kv in {
+                "PREFIX": P, "STATE": self.state, "SECRETS": self.state / "secrets", "CONF": self.conf,
+                "LOG": "/logs/login.log", "SUBNET": "10.189.41", "PUBLIC_PORT": 8443, "SYNAPSE_PORT": SYNAPSE,
+                "JWT_PORT": 13941, "LIVEKIT_BIND": "0.0.0.0", "LIVEKIT_NETWORK": "novrin-talk.network",
+                "EXTERNAL_IP": "false", "ISSUER": "issuer internal", "SYNAPSE_UPSTREAM": f"{P}-synapse:8008",
+                "ADD_HOST": "Environment=LIVEKIT_INSECURE_SKIP_VERIFY_TLS=YES_I_KNOW_WHAT_I_AM_DOING",
+                "JWT_UPSTREAM": f"{P}-lkjwt:8080", "LIVEKIT_UPSTREAM": f"{P}-livekit:13042"}.items()
+              for a in ("--set", f"{kv[0]}={kv[1]}")))
+        shutil.copytree(base / "out/conf", self.conf)
+        (self.conf / "server-name").write_text(NAME)
+        run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", 9,
+            "-subj", "/CN=invalid", "-addext", "subjectAltName=DNS:invalid", "-keyout", self.conf / "refuse.key",
+            "-out", self.conf / "refuse.crt")
+        for name in ("postgres", "synapse", "logs"):
+            (self.state / name).mkdir()
+        # As install.sh does; "podman unshare" is root as far as the containers' user ids go.
+        run("podman", "unshare", "chown", "-R", "991:991", self.state / "synapse",
+            *(self.state / "secrets" / n for n in ("synapse.yaml", "lkjwt.yaml", "livekit.keys")))
+        # Like the home server's Caddyfile: a default name, a home-only site, and the Talk file imported.
+        (base / "Caddyfile").write_text("{\n\tlocal_certs\n\tskip_install_trust\n\tdefault_sni home.local\n}\n"
+                                        "import /talk.caddyfile\nhome.local {\n\trespond \"HOME ONLY\"\n}\n")
+        self.env = dict(os.environ, TALK_CONF=str(self.conf), TALK_STATE=str(self.state), TALK_PREFIX=P,
+                        TALK_URL=f"http://127.0.0.1:{SYNAPSE}")
+
+    def quadlet(self, part):
+        """The podman run arguments of a rendered quadlet, except what only systemd uses."""
+        args, image, command = [], None, []
+        for line in (self.base / f"out/quadlets/novrin-talk-{part}.container").read_text().splitlines():
+            key, _, value = line.partition("=")
+            flag = {"Volume": "-v", "User": "--user", "PublishPort": "-p", "EnvironmentFile": "--env-file",
+                    "HealthCmd": "--health-cmd", "DropCapability": "--cap-drop"}.get(key)
+            if flag:
+                args += [flag, value]
+            elif key == "Environment":
+                args += [a for v in shlex.split(value) for a in ("-e", v)]
+            elif key == "Network":
+                args += ["--network", P]
+            elif key == "NoNewPrivileges":
+                args += ["--security-opt", "no-new-privileges"]
+            elif key == "ReadOnly":
+                args += ["--read-only"]
+            elif key == "Image":
+                image = value
+            elif key == "Exec":
+                command = shlex.split(value)
+        return [*args, image, *command]
+
+    def up(self):
+        net = dict(l.split("=", 1) for l in (self.base / "out/quadlets/novrin-talk.network").read_text().splitlines()
+                   if "=" in l and not l.startswith("#"))
+        run("podman", "network", "create", "--subnet", net["Subnet"], "--gateway", net["Gateway"],
+            *(["--opt", net["Options"]] if "Options" in net else []), P)
+        caddy = ["--network", f"{P}:alias={NAME}", "-p", f"127.0.0.1:{PUBLIC}:8443", "-p", f"127.0.0.1:{LAN}:443",
+                 "-v", f"{self.base}/Caddyfile:/etc/caddy/Caddyfile:ro,z", "-v", f"{self.conf}:{self.conf}:ro,z",
+                 "-v", f"{self.base}/out/novrin-talk.caddyfile:/talk.caddyfile:ro,z",
+                 "-v", f"{self.state}/logs:/logs:z", CADDY_IMAGE]
+        print("caddy validate:", run("podman", "run", "--rm", "--name", f"{P}-validate", *caddy[6:], "caddy", "validate",
+                                     "--config", "/etc/caddy/Caddyfile").stdout.strip() or "ok", flush=True)
+        for part in PARTS:
+            run("podman", "run", "-d", "--name", f"{P}-{part}", *(caddy if part == "caddy" else self.quadlet(part)))
+            if part == "postgres":
+                self.wait(lambda: run("podman", "exec", f"{P}-postgres", "pg_isready", "-h", "127.0.0.1", "-U", "synapse",
+                                      check=False).returncode == 0, part)
+            if part == "synapse":
+                self.wait_synapse()
+        self.wait(lambda: curl("/_matrix/client/versions")[0] == 200, "the public port")
+        self.admin("setup")
+
+    def wait_synapse(self):
+        self.wait(lambda: run("curl", "-fsS", f"http://127.0.0.1:{SYNAPSE}/health", check=False).returncode == 0, "synapse")
+
+    def wait(self, ready, what):
+        for _ in range(90):
+            if ready():
+                return
+            time.sleep(1)
+        raise SystemExit(f"FAIL: {what} did not start\n" + run("podman", "logs", "--tail", "20", f"{P}-synapse", check=False).stderr)
+
+    def admin(self, *args, ok=True):
+        done = run("podman", "unshare", SERVER / "bin/talk-admin", *args, env=self.env, check=False, input="")
+        if ok and done.returncode:
+            raise SystemExit(f"FAIL: talk-admin {args[0]}: {done.stderr}")
+        return done
+
+    def down(self):
+        for part in ("validate", *reversed(PARTS)):
+            run("podman", "rm", "-f", "-v", "-t", "2", f"{P}-{part}", check=False)
+        run("podman", "network", "rm", "-f", P, check=False)
+        # Files made by the containers' users belong to other user ids here.
+        run("podman", "unshare", "rm", "-rf", self.base, check=False)
+
+
+def login(user, password):
+    return curl("/_matrix/client/v3/login", data={"type": "m.login.password", "password": password,
+                                                  "identifier": {"type": "m.id.user", "user": user}})
+
+
+def register(user, password, code):
+    account = {"username": user, "password": password}
+    session = json.loads(curl("/_matrix/client/v3/register", data=account)[1])["session"]
+    for stage in ({"type": "m.login.registration_token", "token": code}, {"type": "m.login.dummy"}):
+        status, body = curl("/_matrix/client/v3/register", data=account | {"auth": stage | {"session": session}})
+    return status, json.loads(body)
+
+
+def isolation():
+    subject = lambda sni: run("openssl", "s_client", "-connect", f"127.0.0.1:{PUBLIC}",
+                              *(("-servername", sni) if sni else ("-noservername",)), check=False, input="").stdout
+    for label, sni, host in (("another site", "home.local", "home.local"), ("the Talk name, then another site", NAME, "home.local"),
+                             ("a bare address", "", "127.0.0.1"), ("an unknown name", "other.example.net", "other.example.net")):
+        status, body = curl("/", sni=sni, host=host)
+        check(status == 0 and body == "", f"public port: {label} gets no answer", (status, body))
+    for sni in ("home.local", "", "other.example.net"):
+        shown = subject(sni)
+        check("CN=invalid" in shown.replace(" ", "") and "home.local" not in shown,
+              f"public port: the certificate for {sni or 'no name'} says nothing", shown[:300])
+    shown = subject(NAME)
+    check("BEGIN CERTIFICATE" in shown and "invalid" not in shown, "public port: the Talk name has its own certificate", shown[:300])
+    check(curl("/", sni="home.local", host="home.local", port=LAN)[1] == "HOME ONLY", "the home site still works on the home port")
+    for path in ("/", "/_synapse/admin/v1/register", "/_synapse/admin/v1/server_version", "/_synapse/metrics", "/health",
+                 "/_synapse/client/", "/_matrix/federation/v1/version", "/_matrix/federation/v1/openid/userinfo",
+                 "/_matrix/key/v2/server", "/.well-known/matrix/server", "/livekit/sfu/twirp/livekit.RoomService/ListRooms",
+                 "/livekit/sfu/", "/livekit/jwt/healthz", "/livekit/jwt/sfu_webhook", "/_matrix/app/v1/ping",
+                 "/_matrix/client/../../_synapse/admin/v1/server_version", "//_synapse/admin/v1/server_version",
+                 "/_matrix/client/%2e%2e/%2e%2e/_synapse/admin/v1/server_version", "/%5fsynapse/admin/v1/server_version",
+                 "/_matrix/client/..%2f..%2f_synapse/admin/v1/server_version"):
+        # Rootless podman makes this test's LAN requests come from the containers' own subnet, which may
+        # use these three on the LAN port.
+        inner = path.endswith(("/openid/userinfo", "/ListRooms", "/.well-known/matrix/server"))
+        for port in (PUBLIC,) if inner else (PUBLIC, LAN):
+            status, body = curl(path, port=port)
+            check(status in (400, 404) and "server_version" not in body and "nonce" not in body, f"{port} {path} is {status}", (status, body))
+
+
+def main():
+    base = Path(tempfile.mkdtemp(prefix=f"{P}-", dir=os.environ.get("TALK_TEST_DIR")))
+    stacks = [Stack(base / "one"), Stack(base / "two")] if not (base / "one").mkdir() and not (base / "two").mkdir() else []
+    one, two = stacks
+    try:
+        one.up()
+        isolation()
+        well_known = json.loads(curl("/.well-known/matrix/client")[1])
+        check(well_known["m.homeserver"]["base_url"] == f"https://{NAME}", "well-known names the server")
+
+        code = re.search(r"Invite code: (\S+)", one.admin("invite").stdout).group(1)
+        revoked = re.search(r"Invite code: (\S+)", one.admin("invite").stdout).group(1)
+        one.admin("revoke", revoked)
+        password = "correct horse"
+        check(register("eve", password, revoked)[0] == 401, "a revoked code is refused")
+        status, ann = register("ann", password, code)
+        check(status == 200, "register with an invite", ann)
+        check(register("bob", password, code)[0] == 401, "a used code is refused")
+        check(f"{code}  used" in one.admin("invites").stdout, "talk-admin invites shows it as used")
+        generated = re.search(r"only now\): (\S+)", one.admin("create-admin", "boss", "--generate").stdout).group(1)
+        check(login("boss", generated)[0] == 200, "create-admin")
+        generated = re.search(r"only now\): (\S+)", one.admin("reset-password", "boss", "--generate").stdout).group(1)
+        check(login("boss", generated)[0] == 200, "reset-password")
+
+        status, body = login("ann", password)
+        token = json.loads(body)["access_token"]
+        check(status == 200, "log in")
+        photo = base / "photo"
+        photo.write_bytes(JPEG)
+        status, body = curl("/_matrix/media/v3/upload", "--data-binary", f"@{photo}", token=token)
+        media = json.loads(body)["content_uri"].removeprefix("mxc://")
+        download = lambda t: curl(f"/_matrix/client/v1/media/download/{media}", token=t)
+        check(download(token) == (200, JPEG.decode("latin-1")), "upload and download media")
+
+        room = json.loads(curl("/_matrix/client/v3/createRoom", data={}, token=token)[1])["room_id"]
+        user = f"@ann:{NAME}"
+        openid = json.loads(curl(f"/_matrix/client/v3/user/{user}/openid/request_token", data={}, token=token)[1])
+        ask = lambda t: curl("/livekit/jwt/sfu/get", data={"room": room, "openid_token": t, "device_id": ann["device_id"]})
+        status, body = ask(openid)
+        check(status == 200 and json.loads(body)["url"] == f"wss://{NAME}/livekit/sfu", "a call token", (status, body))
+        jwt = json.loads(body)["jwt"]
+        check(curl(f"/livekit/sfu/rtc/validate?access_token={jwt}")[0] == 200, "LiveKit accepts it on the public port")
+        check(curl("/livekit/sfu/rtc/validate?access_token=x")[0] == 401, "LiveKit refuses a wrong one")
+        check(ask(openid | {"access_token": "x"})[0] == 401, "no call token for a wrong identity")
+        # The caller names the server to ask. Nothing in the stack may reach one outside it.
+        started = time.time()
+        check(ask(openid | {"matrix_server_name": "matrix.org"})[0] >= 400, f"no call token for another server ({time.time() - started:.1f} s)")
+        out = run("podman", "exec", f"{P}-synapse", "curl", "-sS", "--max-time", "5", "http://1.1.1.1/", check=False)
+        check(out.returncode != 0, "the containers cannot call out", out.stdout[:80])
+
+        codes = [login("ann", "wrong")[0] for _ in range(8)]
+        check(codes[0] == 403 and codes[-1] == 429, "password guessing is slowed down", codes)
+        log = (one.state / "logs/login.log").read_text() if os.access(one.state / "logs/login.log", os.R_OK) else ""
+        check('"status":403' in log and "openid" not in log and token not in log, "the login log has sign-ins only, and no tokens", log[:300])
+        if os.environ.get("TALK_TEST_LOG"):
+            shutil.copy(one.state / "logs/login.log", os.environ["TALK_TEST_LOG"])
+        logs = "".join(run("podman", "logs", f"{P}-{p}").stdout + run("podman", "logs", f"{P}-{p}").stderr for p in PARTS)
+        values = re.findall(r"[0-9a-f]{64}", run("podman", "unshare", "cat", *(one.state / "secrets").iterdir()).stdout)
+        check(len(values) >= 6 and not [v for v in values if v in logs], "no secret in the container logs")
+        print(run("podman", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", *(f"{P}-{p}" for p in PARTS)).stdout)
+
+        archive = base / "talk.tar"
+        one.admin("backup", archive)
+        check(archive.stat().st_mode & 0o777 == 0o600, "the backup is private")
+        refused = one.admin("restore", archive, ok=False)
+        check("already has 2 account(s)" in refused.stderr and download(token)[0] == 200,
+              "restore refuses a server with accounts", refused.stderr)
+        one.down()
+        two.up()
+        (two.conf / "server-name").write_text("other.example.org")
+        refused = two.admin("restore", archive, ok=False)
+        check("this server is other.example.org" in refused.stderr, "restore refuses another server's backup", refused.stderr)
+        (two.conf / "server-name").write_text(NAME)
+        two.admin("restore", archive)
+        two.wait_synapse()
+        two.wait(lambda: curl("/_matrix/client/versions")[0] == 200, "the public port")
+        status, body = login("ann", password)
+        check(status == 200, "after restore, the same user logs in", body)
+        check(download(json.loads(body)["access_token"]) == (200, JPEG.decode("latin-1")), "after restore, the media bytes match")
+        check("used" in two.admin("invites").stdout, "after restore, talk-admin still works")
+        print("PASS")
+    finally:
+        if os.environ.get("TALK_TEST_KEEP"):
+            sys.exit(f"kept: {base}")
+        one.down()
+        two.down()
+        shutil.rmtree(base, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

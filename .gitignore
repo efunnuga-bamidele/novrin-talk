@@ -12,3 +12,6 @@ key.properties
 
 # Local working files
 .superpowers/
+
+# Python
+__pycache__/

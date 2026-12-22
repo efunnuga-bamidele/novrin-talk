@@ -1,0 +1,33 @@
+# Novrin Talk: lk-jwt-service (gives this server's users their tokens for a call).
+[Unit]
+Description=Novrin Talk: call tokens
+Requires=novrin-talk-synapse.service
+After=novrin-talk-synapse.service novrin-talk-livekit.service
+
+[Container]
+ContainerName=@PREFIX@-lkjwt
+Image=ghcr.io/element-hq/lk-jwt-service:0.11.0@sha256:ad00da4396e3fe43d7ba6f68940727ac99591ef31ee1adf9c3a0d6a04ef2e357
+User=@UID@:@UID@
+Network=novrin-talk.network
+PublishPort=127.0.0.1:@JWT_PORT@:8080
+# The public name, answered by Caddy on this machine.
+@ADD_HOST@
+Environment=LIVEKIT_JWT_BIND=:8080
+Environment=LIVEKIT_URL=wss://@SERVER_NAME@/livekit/sfu
+Environment=LIVEKIT_KEY_FILE=/secrets/livekit.keys
+Environment=LIVEKIT_HS_SERVER_NAME=@SERVER_NAME@
+Environment=LIVEKIT_AS_REGISTRATION_FILE=/secrets/lkjwt.yaml
+Environment=LIVEKIT_CS_API_URL_OVERRIDES=@SERVER_NAME@=http://@PREFIX@-synapse:8008
+Environment=LIVEKIT_SANITY_CHECK_INTERVAL_SECONDS=60
+Volume=@SECRETS@/livekit.keys:/secrets/livekit.keys:ro,z
+Volume=@SECRETS@/lkjwt.yaml:/secrets/lkjwt.yaml:ro,z
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,30 @@
+# Novrin Talk: Synapse (accounts, messages, media). Only Caddy and talk-admin reach it, on 127.0.0.1.
+[Unit]
+Description=Novrin Talk: Synapse
+Requires=novrin-talk-postgres.service
+After=novrin-talk-postgres.service
+
+[Container]
+ContainerName=@PREFIX@-synapse
+Image=docker.io/matrixdotorg/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550
+User=@UID@:@UID@
+Network=novrin-talk.network
+PublishPort=127.0.0.1:@SYNAPSE_PORT@:8008
+Volume=@CONF@/synapse:/config:ro,z
+Volume=@SECRETS@/synapse.yaml:/secrets/synapse.yaml:ro,z
+Volume=@SECRETS@/lkjwt.yaml:/secrets/lkjwt.yaml:ro,z
+Volume=@STATE@/synapse:/data:Z
+# PGPASSWORD.
+EnvironmentFile=@SECRETS@/postgres.env
+Exec=run --config-path /config/homeserver.yaml --config-path /secrets/synapse.yaml
+DropCapability=all
+NoNewPrivileges=true
+HealthCmd=curl -fsS -o /dev/null http://127.0.0.1:8008/health
+Notify=healthy
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

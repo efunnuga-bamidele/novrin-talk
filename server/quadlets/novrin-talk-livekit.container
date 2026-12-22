@@ -1,0 +1,25 @@
+# Novrin Talk: LiveKit (call media). Host network, so firewalld's zones apply to its two media ports:
+# on a public Wi-Fi they are closed like everything else. Its API listens on 127.0.0.1, behind Caddy.
+[Unit]
+Description=Novrin Talk: LiveKit
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=@PREFIX@-livekit
+Image=docker.io/livekit/livekit-server:v1.14.1@sha256:c706987d9ce8f8259cf715c26d1ae079e9b381546a1fb3b012d363bd44ec0e8f
+User=@UID@:@UID@
+Network=@LIVEKIT_NETWORK@
+Volume=@CONF@/livekit:/config:ro,z
+Volume=@SECRETS@/livekit.keys:/secrets/livekit.keys:ro,z
+Exec=--config /config/livekit.yaml
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,65 @@
+# Novrin Talk: Synapse. Written by install.sh; change server/templates and run it again.
+# Secrets are in a second file, /secrets/synapse.yaml.
+server_name: "@SERVER_NAME@"
+public_baseurl: "https://@SERVER_NAME@/"
+report_stats: false
+pid_file: /data/homeserver.pid
+log_config: /config/log.yaml
+
+listeners:
+  # Published on 127.0.0.1 only, so X-Forwarded-For can only come from Caddy on this machine.
+  # openid: lk-jwt-service checks a caller's identity there. No federation resource.
+  - port: 8008
+    type: http
+    bind_addresses: ["0.0.0.0"]
+    x_forwarded: true
+    resources:
+      - names: [client, openid]
+
+# The password comes from PGPASSWORD.
+database:
+  name: psycopg2
+  args: { user: synapse, dbname: synapse, host: @PREFIX@-postgres, port: 5432, cp_min: 2, cp_max: 10 }
+
+media_store_path: /data/media_store
+max_upload_size: 100M
+# Fetching previews would make the server request any address a user types.
+url_preview_enabled: false
+
+# Accounts only with an invite code.
+enable_registration: true
+registration_requires_token: true
+allow_guest_access: false
+password_config:
+  policy: { enabled: true, minimum_length: 8 }
+
+# No federation, and nothing about users for someone who is not signed in.
+federation_domain_whitelist: []
+trusted_key_servers: []
+allow_public_rooms_over_federation: false
+require_auth_for_profile_requests: true
+enable_metrics: false
+
+# Per address: a family behind one home connection can sign in together. Per account: password
+# guessing stops after 5 tries, then one try every 100 seconds, from any number of addresses.
+rc_login:
+  address: { per_second: 0.05, burst_count: 10 }
+  account: { per_second: 0.05, burst_count: 10 }
+  failed_attempts: { per_second: 0.01, burst_count: 5 }
+rc_registration: { per_second: 0.05, burst_count: 10 }
+rc_registration_token_validity: { per_second: 0.05, burst_count: 5 }
+# Calls send key and keep-alive events in bursts.
+rc_message: { per_second: 1, burst_count: 30 }
+rc_delayed_event_mgmt: { per_second: 1, burst_count: 20 }
+
+# Calls (MatrixRTC).
+max_event_delay_duration: 24h
+app_service_config_files: [/secrets/lkjwt.yaml]
+experimental_features:
+  msc4502_enabled: true
+  msc4512_enabled: true
+matrix_rtc:
+  transports:
+    - type: m.livekit
+      url: wss://@SERVER_NAME@/livekit/sfu
+  advertise_msc4195_stable: true

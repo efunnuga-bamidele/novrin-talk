@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Install, update or remove the Novrin Talk server on this machine. Run it with sudo.
+#
+# Usage: install.sh --server-name NAME [--dry-run]
+#        install.sh --uninstall [--delete-data] [--dry-run]
+#
+# NAME is the public DNS name. It becomes part of every account and can never be changed afterwards.
+# Safe to run again: secrets and data are kept, and the files are written again.
+# --dry-run prints every step and changes nothing. --uninstall keeps /var/lib/novrin-talk (messages,
+# media, secrets); --delete-data removes that too, after you type the server name.
+set -euo pipefail
+
+HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${TALK_ROOT:-} # the tests install into a scratch directory
+STATE=$ROOT/var/lib/novrin-talk
+CONF=$ROOT/etc/novrin-talk
+UNITS=$ROOT/etc/containers/systemd
+LOG=$ROOT/var/log/caddy/novrin-talk-login.log
+JAIL=$ROOT/etc/fail2ban/jail.d/novrin-talk.local
+FILTER=$ROOT/etc/fail2ban/filter.d/novrin-talk.conf
+BACKUP_DROPIN=$ROOT/etc/systemd/system/novrin-backup.service.d/50-novrin-talk.conf
+ADMIN=$ROOT/usr/local/bin/talk-admin
+UID_TALK=991
+SERVICES=(novrin-talk-postgres novrin-talk-synapse novrin-talk-livekit novrin-talk-lkjwt)
+PORTS=(8443/tcp 7881/tcp 7882/udp)
+
+die() { echo "install.sh: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+run() { # run a command, or print it with --dry-run
+  if ((dry)); then printf '    would run:'; printf ' %q' "$@"; echo; else "$@"; fi
+}
+usage() { sed -n '4,5p' "$0" | cut -c3- >&2; exit 2; }
+
+name='' dry=0 uninstall=0 delete=0
+while (($#)); do
+  case $1 in
+    --server-name) [[ $# -ge 2 ]] || usage; name=$2; shift ;;
+    --dry-run) dry=1 ;;
+    --uninstall) uninstall=1 ;;
+    --delete-data) delete=1 ;;
+    *) usage ;;
+  esac
+  shift
+done
+if ((uninstall)); then [[ -z $name ]] || usage; else [[ -n $name && $delete == 0 ]] || usage; fi
+((dry)) || [[ -n $ROOT || $EUID -eq 0 ]] || die "run it with sudo (or add --dry-run)"
+installed=$(cat "$CONF/server-name" 2>/dev/null || true)
+
+# The Caddyfile that the service really runs, and the folder of site files it imports.
+caddyfile=$(systemctl show caddy.service -p ExecStart --value 2>/dev/null | sed -n 's/.*--config \([^ ;]*\).*/\1/p' | head -n 1)
+case $caddyfile in
+  /usr/share/novrin-server/*) sites=$ROOT/etc/novrin-server/caddy ;;
+  *)
+    caddyfile=${caddyfile:-/etc/caddy/Caddyfile}
+    sites=$ROOT/etc/caddy/Caddyfile.d
+    ((uninstall)) || grep -Eq '^import (/etc/caddy/)?Caddyfile\.d/\*\.caddyfile' "$ROOT$caddyfile" 2>/dev/null ||
+      die "$caddyfile does not import Caddyfile.d/*.caddyfile; add that line first"
+    ;;
+esac
+SITE=$sites/novrin-talk.caddyfile
+
+caddy_check() { # as the caddy user: as root it would create root-owned log files that Caddy cannot open
+  (
+    env_file=$ROOT/var/lib/novrin-server/caddy.env
+    if [[ -f $env_file ]]; then
+      while IFS= read -r line; do [[ $line != [A-Za-z_]*=* ]] || export "${line?}"; done <"$env_file"
+    fi
+    runuser -u caddy -- caddy validate --config "$ROOT$caddyfile" --adapter caddyfile >/dev/null
+  )
+}
+
+# Put the site file FILE in place ('' removes it) and load it. If Caddy does not accept it, put back
+# what was there: a file Caddy cannot load would keep every other site down after the next restart.
+activate_site() {
+  local new=$1 old=''
+  if [[ -f $SITE ]]; then old=$(mktemp); cp -p "$SITE" "$old"; fi
+  mkdir -p "$sites"
+  if [[ -n $new ]]; then install -m 0644 "$new" "$SITE"; else rm -f "$SITE"; fi
+  if caddy_check && { ! systemctl is-active -q caddy.service || systemctl reload caddy.service; }; then
+    [[ -z $old ]] || rm -f "$old"
+    return 0
+  fi
+  if [[ -n $old ]]; then cp -p "$old" "$SITE"; rm -f "$old"; else rm -f "$SITE"; fi
+  systemctl try-reload-or-restart caddy.service || true
+  die "Caddy did not accept the Talk site, so the old configuration is back. See: journalctl -u caddy -n 30"
+}
+
+port_open() { # PORT/PROTO: does the default zone already let it in?
+  local range low high
+  for range in $(firewall-cmd --list-ports); do
+    [[ ${range#*/} == "${1#*/}" ]] || continue
+    low=${range%/*} high=${low#*-} low=${low%-*}
+    ((${1%/*} < low || ${1%/*} > high)) || return 0
+  done
+  return 1
+}
+
+if ((uninstall)); then
+  say "Remove Novrin Talk${installed:+ ($installed)}"
+  if ((delete && !dry)); then
+    [[ -n $installed ]] || die "no server name is recorded in $CONF; delete $STATE yourself"
+    read -rp "This deletes every account, message and file. It cannot be undone. Type $installed: " answer
+    [[ $answer == "$installed" ]] || die "nothing was removed"
+  fi
+  say "Caddy: take the Talk site out"
+  if ((dry)); then echo "    would remove: $SITE and reload Caddy"; elif [[ -f $SITE ]]; then activate_site ''; fi
+  say "Services: ${SERVICES[*]}"
+  for s in "${SERVICES[@]}"; do run systemctl stop "$s.service" || true; done
+  for s in "${SERVICES[@]}"; do run rm -f "$UNITS/$s.container"; done
+  run rm -f "$UNITS/novrin-talk.network" "$BACKUP_DROPIN" "$ADMIN"
+  run systemctl daemon-reload
+  run podman network rm -f novrin-talk || true
+  if [[ -f $JAIL ]]; then
+    run rm -f "$JAIL" "$FILTER"
+    run systemctl try-reload-or-restart fail2ban.service || true
+  fi
+  if [[ -f $CONF/firewall-ports ]]; then
+    say "Firewall: close the ports this script opened"
+    while read -r zone port; do
+      run firewall-cmd -q --permanent --zone="$zone" --remove-port="$port" || true
+      run firewall-cmd -q --zone="$zone" --remove-port="$port" || true
+    done <"$CONF/firewall-ports"
+  fi
+  if ((delete)); then run rm -rf "$STATE" "$CONF"; else
+    run rm -f "$CONF/firewall-ports"
+    echo "Kept: $STATE and $CONF. Running install.sh --server-name ${installed:-NAME} brings everything back."
+  fi
+  echo "Remove the router's port forwards yourself."
+  exit 0
+fi
+
+say "Check"
+for tool in podman caddy python3 openssl systemctl; do
+  command -v "$tool" >/dev/null || die "$tool is missing"
+done
+[[ -z $installed || $installed == "$name" ]] ||
+  die "this server is $installed. The name is part of every account and cannot be changed"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Also checks the name. The secrets made here are thrown away.
+python3 "$HERE/render.py" --server-name "$name" --secrets "$work/check-secrets" --out "$work/check"
+if [[ -z $installed ]]; then
+  busy=$(ss -Htuln | awk '{print $5}' | grep -E ':(8443|7881|7882|13040|13041|13042)$' || true)
+  [[ -z $busy ]] || die "these addresses are already in use: ${busy//$'\n'/ }"
+fi
+echo "    Server name: $name   Caddyfile: $caddyfile   Talk site: $SITE"
+
+say "Files and secrets (existing secrets are kept; new ones are mode 0600)"
+if ((dry)); then
+  echo "    would write: $CONF, $STATE/secrets, ${SERVICES[*]/#/$UNITS/}, $UNITS/novrin-talk.network, $ADMIN"
+else
+  install -d -m 0755 "$CONF" "$UNITS" "$(dirname "$ADMIN")"
+  echo "$name" >"$CONF/server-name"
+  install -d -m 0700 "$STATE" "$STATE/secrets" "$STATE/postgres"
+  install -d -m 0700 -o "$UID_TALK" -g "$UID_TALK" "$STATE/synapse"
+  python3 "$HERE/render.py" --server-name "$name" --secrets "$STATE/secrets" --out "$work/new"
+  # The containers run as this user; the folder above stays root's.
+  chown "$UID_TALK:$UID_TALK" "$STATE"/secrets/{synapse.yaml,lkjwt.yaml,livekit.keys}
+  cp -r "$work/new/conf/." "$CONF/"
+  if [[ ! -f $CONF/refuse.key ]]; then # shown to clients that ask the public port for another name
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj /CN=invalid \
+      -addext subjectAltName=DNS:invalid -keyout "$CONF/refuse.key" -out "$CONF/refuse.crt" 2>/dev/null
+    chown caddy:caddy "$CONF/refuse.key"
+  fi
+  install -m 0755 "$HERE/bin/talk-admin" "$ADMIN"
+  install -m 0644 "$work"/new/quadlets/* "$UNITS/"
+  install -d -m 0755 -o caddy -g caddy "$(dirname "$LOG")"
+  [[ -f $LOG ]] || install -m 0640 -o caddy -g caddy /dev/null "$LOG"
+  ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$(dirname "$LOG")" "$ADMIN"
+fi
+
+say "Containers (the first start downloads about 600 MB)"
+run systemctl daemon-reload
+for s in "${SERVICES[@]}"; do run systemctl restart "$s.service"; done
+run "$ADMIN" setup
+
+say "Caddy: validate the Talk site, then load it; undone at once if Caddy refuses it"
+if ((dry)); then echo "    would write: $SITE and reload Caddy"; else activate_site "$work/new/novrin-talk.caddyfile"; fi
+
+say "Firewall: ${PORTS[*]}"
+if firewall-cmd -q --state 2>/dev/null; then
+  zone=$(firewall-cmd --get-default-zone)
+  for port in "${PORTS[@]}"; do
+    if port_open "$port"; then echo "    $port is already open in zone $zone"; continue; fi
+    run firewall-cmd -q --permanent --zone="$zone" --add-port="$port"
+    run firewall-cmd -q --zone="$zone" --add-port="$port"
+    ((dry)) || echo "$zone $port" >>"$CONF/firewall-ports"
+  done
+else
+  echo "    firewalld is not running: nothing to open"
+fi
+
+if systemctl is-active -q fail2ban.service; then
+  say "fail2ban: ban addresses that keep failing to sign in"
+  if ((dry)); then echo "    would write: $JAIL $FILTER"; else
+    install -m 0644 "$HERE/fail2ban/novrin-talk.conf" "$FILTER"
+    install -m 0644 "$HERE/fail2ban/novrin-talk.local" "$JAIL"
+    if ! fail2ban-client -t >/dev/null || ! systemctl reload fail2ban.service; then
+      rm -f "$JAIL" "$FILTER"
+      systemctl try-reload-or-restart fail2ban.service || true
+      echo "    fail2ban did not accept the jail, so it was taken out. Synapse's own limits still apply." >&2
+    fi
+  fi
+fi
+
+if systemctl cat novrin-backup.service >/dev/null 2>&1; then
+  say "Nightly backup: put a Talk archive where the restic backup picks it up"
+  if ((dry)); then echo "    would write: $BACKUP_DROPIN"; else
+    install -d -m 0755 "$(dirname "$BACKUP_DROPIN")"
+    printf '%s\n' '# Novrin Talk: a fresh archive before the nightly backup. A failure does not stop the backup.' \
+      '[Service]' 'ExecStartPre=-/usr/bin/mkdir -p -m 0700 /var/lib/novrin-server/novrin-talk' \
+      'ExecStartPre=-/usr/local/bin/talk-admin backup --replace /var/lib/novrin-server/novrin-talk/talk.tar' >"$BACKUP_DROPIN"
+    systemctl daemon-reload
+  fi
+fi
+
+cat <<TEXT
+
+Router port forwards to this machine (nothing else):
+    external 443/tcp   -> 8443/tcp   the app, sign-in and media. NOT to 443: that has your home sites
+    external 7881/tcp  -> 7881/tcp   calls, when UDP is blocked
+    external 7882/udp  -> 7882/udp   calls
+Then: sudo talk-admin create-admin YOU, and sudo talk-admin invite for each person.
+TEXT
