@@ -59,6 +59,22 @@ class FakeSqlite extends Fake implements DatabaseFactory, Database {
   Future<void> close() async => closed = true;
 }
 
+/// A working SQLite that takes until [finishClosing] to close.
+class SlowSqlite extends FakeSqlite {
+  SlowSqlite()
+    : super([
+        {'cipher_version': '4'},
+      ]);
+
+  final finishClosing = Completer<void>();
+
+  @override
+  Future<void> execute(String sql, [List<Object?>? arguments]) async {}
+
+  @override
+  Future<void> close() => finishClosing.future;
+}
+
 /// A keystore that can be made to answer in any order: each access waits until
 /// [step] lets it through.
 class SteppedKeystore implements StoreKeyProvider {
@@ -225,9 +241,18 @@ void main() {
     });
 
     test('a store that is being closed is opened after that', () async {
-      final first = await open();
+      final slow = SlowSqlite();
+      final first = await openTalkStore(
+        'alice',
+        FixedKeyProvider(key),
+        directory: dir,
+        factory: slow,
+      );
       final closing = first.close();
-      final second = await open();
+      final opening = open();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      slow.finishClosing.complete();
+      final second = await opening;
       await closing;
       expect(second, isNot(same(first)));
       await second.execute('CREATE TABLE t (v TEXT)');
