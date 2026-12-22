@@ -5,7 +5,7 @@ About 300 MB of memory idle. `dev/` is a separate server for tests.
 
 ## Install
 
-You need Podman 5 or later, a public DNS name that points to your router, Caddy as a system service, and
+You need Podman 5 or later with netavark 1.7 or later, a public DNS name that points to your router, Caddy as a system service, and
 firewalld running. The ports are opened in the zone of the network that has the default route, never in
 `public`, `novrin-public`, `drop`, `block` or `external`; `--zone` names another one.
 

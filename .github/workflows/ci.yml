@@ -101,5 +101,14 @@ jobs:
               "$image" caddy validate --config /Caddyfile --adapter caddyfile
           done
 
+      # Ubuntu's netavark 1.4 ignores no_default_route, which install.sh refuses.
+      - name: A netavark that can keep the containers in
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/netavark.gz" https://github.com/containers/netavark/releases/download/v1.17.2/netavark.gz
+          echo "2d3bf9b2adae4b061767894aaebe5ddf5f4eadbc15e95826fffb3dac7a658100  $RUNNER_TEMP/netavark.gz" | sha256sum -c
+          gunzip "$RUNNER_TEMP/netavark.gz"
+          sudo install -D -m 0755 "$RUNNER_TEMP/netavark" /usr/local/libexec/podman/netavark
+          podman info --format '{{.Host.NetworkBackendInfo.Path}} {{.Host.NetworkBackendInfo.Version}}'
+
       - name: End to end
         run: server/tests/e2e.py

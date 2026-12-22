@@ -381,6 +381,10 @@ for tool in podman caddy python3 openssl systemctl systemd-sysusers getent firew
 done
 [[ -z $installed || $installed == "$name" ]] ||
   die "this server is $installed. The name is part of every account and cannot be changed"
+# An older one ignores no_default_route without a word, and the containers could then call out.
+netavark=$(podman info --format '{{.Host.NetworkBackendInfo.Version}}' 2>/dev/null || true) netavark=${netavark##* }
+[[ $netavark =~ ^[0-9]+\.[0-9.]+$ && $(printf '%s\n' 1.7 "$netavark" | sort -V | head -n 1) == 1.7 ]] ||
+  die "Podman's network program netavark is ${netavark:-not known here} and must be 1.7 or later, or Talk's containers are not kept away from the internet"
 firewall-cmd -q --state 2>/dev/null ||
   die "firewalld is not running. It keeps the Talk containers away from this machine's other services"
 find_zone
@@ -519,6 +523,13 @@ started=1
 for s in "${SERVICES[@]}"; do run systemctl restart "$s.service"; done
 run systemctl enable --now novrin-talk-address.timer
 run "$ADMIN" setup
+if ((!dry)); then
+  # What really holds, whatever the versions say.
+  routes=$(podman exec novrin-talk-synapse cat /proc/net/route 2>/dev/null || true)
+  if [[ $routes != *Destination* ]] || awk '$2 == "00000000" {found = 1} END {exit !found}' <<<"$routes"; then
+    die "Talk's containers are not cut off from the internet, or that could not be checked. Stop them with: sudo systemctl stop ${SERVICES[*]}"
+  fi
+fi
 
 say "Caddy: validate the Talk site, then load it; undone at once if Caddy refuses it"
 if ((dry)); then

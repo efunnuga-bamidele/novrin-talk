@@ -560,6 +560,9 @@ def main():
         # The caller names the server to ask. Nothing in the stack may reach one outside it.
         started = time.time()
         check(ask(openid | {"matrix_server_name": "matrix.org"})[0] >= 400, f"no call token for another server ({time.time() - started:.1f} s)")
+        # An answer that is late proves nothing, so look at the routes too.
+        routes = run("podman", "exec", f"{P}-synapse", "cat", "/proc/net/route").stdout
+        check("Destination" in routes and not re.search(r"^\S+\s+00000000\s", routes, re.M), "the containers have no way out", routes)
         out = run("podman", "exec", f"{P}-synapse", "curl", "-sS", "--max-time", "5", "http://1.1.1.1/", check=False)
         check(out.returncode != 0, "the containers cannot call out", out.stdout[:80])
 

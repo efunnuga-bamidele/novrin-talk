@@ -593,6 +593,7 @@ class Install(unittest.TestCase):
         for tool in ("podman", "caddy", "systemctl", "runuser", "firewall-cmd", "fail2ban-client", "ss", "chown",
                      "restorecon"):
             self.stub(tool, "")
+        self.stub("podman", self.PODMAN)
         self.stub("runuser", self.AS_CADDY)
         self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1" = cat ] && exit 1; [ "$2 $3" = "-q fail2ban.service" ] && exit 1')
         self.stub("ip", 'echo "default via 192.0.2.9 dev vpn0 metric 700"; echo "default via 192.0.2.1 dev wlan0 proto dhcp metric 600"')
@@ -618,6 +619,8 @@ class Install(unittest.TestCase):
         self.stub("userdel", f'sed -i "/^$1:/d" "{self.users}"')
         self.stub("stat", f'[ "$2" != %u:%g ] || exec cat "{self.owners}/${{3##*/}}"; exec /usr/bin/stat "$@"')
 
+    ROUTE = "Iface Destination Gateway\\neth0 0029BD0A 00000000"
+    PODMAN = f'[ "$1" != info ] || echo "netavark 2.1.0"; [ "$1 $3" != "exec cat" ] || printf "{ROUTE}\\n"; '
     AS_CADDY = 'shift 3; [ "$1" = caddy ] || exec "$@"'  # runuser -u caddy -- COMMAND
 
     def backup_does(self, body):
@@ -627,7 +630,7 @@ class Install(unittest.TestCase):
         """An install with a database, running."""
         self.assertEqual(self.install("--server-name", NAME).returncode, 0)
         (self.root / "var/lib/novrin-talk/postgres/PG_VERSION").write_text(version + "\n")
-        self.stub("podman", '[ "$1" != inspect ] || echo true')
+        self.stub("podman", self.PODMAN + '[ "$1" != inspect ] || echo true')
         self.calls.write_text("")
 
     def everything(self):
@@ -711,7 +714,7 @@ class Install(unittest.TestCase):
     def test_images_are_here_before_anything_stops(self):
         self.lived_in()
         self.own("991:991", "999:999")  # the services stop early for this
-        self.stub("podman", '[ "$1" != inspect ] || echo true; [ "$1 $2" != "image exists" ] || exit 1')
+        self.stub("podman", self.PODMAN + '[ "$1" != inspect ] || echo true; [ "$1 $2" != "image exists" ] || exit 1')
         done = self.install("--server-name", NAME)
         self.assertEqual(done.returncode, 0, done.stderr)
         calls = self.calls.read_text()
@@ -720,7 +723,7 @@ class Install(unittest.TestCase):
         self.assertLess(max(pulls), re.search(self.CHANGES, calls).start())
         self.assertLess(max(pulls), re.search("systemctl (stop|restart) novrin-talk", calls).start())
 
-        self.stub("podman", '[ "$1" != inspect ] || echo true; [ "$1 $2" != "image exists" ] || exit 1; '
+        self.stub("podman", self.PODMAN + '[ "$1" != inspect ] || echo true; [ "$1 $2" != "image exists" ] || exit 1; '
                   'case "$*" in pull*livekit*) echo "no network" >&2; exit 1;; esac')
         self.calls.write_text("")
         before = self.everything()
@@ -729,6 +732,28 @@ class Install(unittest.TestCase):
         self.assertIn("nothing was changed", done.stderr)
         self.assertEqual(self.everything(), before)
         self.assertNotRegex(self.calls.read_text(), self.CHANGES)
+
+    def test_the_containers_must_be_cut_off(self):
+        before = self.everything()
+        for version in ("netavark 1.4.0", "netavark 1.6.9", ""):
+            self.stub("podman", self.PODMAN.replace("netavark 2.1.0", version))
+            for extra in ((), ("--dry-run",)):
+                done = self.install("--server-name", NAME, *extra)
+                self.assertNotEqual(done.returncode, 0, version)
+                self.assertIn("must be 1.7 or later", done.stderr)
+        self.assertEqual(self.everything(), before)
+        self.assertNotRegex(self.calls.read_text(), self.CHANGES)
+        site = self.root / "etc/caddy/Caddyfile.d/novrin-talk.caddyfile"
+        for routes in (self.ROUTE + "\\neth0 00000000 0129BD0A", ""):
+            self.stub("podman", self.PODMAN.replace(self.ROUTE, routes))
+            done = self.install("--server-name", NAME)
+            self.assertNotEqual(done.returncode, 0, routes)
+            self.assertIn("not cut off from the internet", done.stderr)
+            self.assertFalse(site.exists())
+        self.stub("podman", self.PODMAN.replace("2.1.0", "1.17.2"))
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(site.exists())
 
     def test_another_major_postgresql_is_refused(self):
         self.lived_in("15")
