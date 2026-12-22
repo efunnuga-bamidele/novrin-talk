@@ -85,6 +85,18 @@ class EncryptionUnavailable extends TalkAuthError {
       );
 }
 
+/// The server ended the session of [username] on this device, and someone else
+/// wants to sign in. That would delete the messages, so it takes a logout.
+class OtherAccountOnDevice extends TalkAuthError {
+  const OtherAccountOnDevice(this.username)
+    : super(
+        'This device still has the messages of $username. Sign in as '
+        '$username, or log out first to delete them.',
+      );
+
+  final String username;
+}
+
 /// A refusal without a class of its own.
 class AuthRefused extends TalkAuthError {
   const AuthRefused(this.code) : super('The server refused this ($code).');

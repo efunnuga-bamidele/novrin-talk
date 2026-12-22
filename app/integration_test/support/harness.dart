@@ -23,13 +23,16 @@ final _random = Random.secure();
 String uniqueName([String prefix = 'user']) =>
     '$prefix${DateTime.now().millisecondsSinceEpoch}${_random.nextInt(10000)}';
 
-/// A new invite code, good for [uses] accounts.
-Future<String> newInviteCode({int uses = 1}) async {
+/// A new invite code, good for [uses] accounts, until [expires] if given.
+Future<String> newInviteCode({int uses = 1, DateTime? expires}) async {
   final script = Platform.environment['TALK_MAKE_TOKEN'];
   if (script == null) {
     fail('TALK_MAKE_TOKEN is not set; start with tool/integration_test.sh');
   }
-  final result = await Process.run(script, ['$uses']);
+  final result = await Process.run(script, [
+    '$uses',
+    if (expires != null) '${expires.millisecondsSinceEpoch}',
+  ]);
   if (result.exitCode != 0) fail('make_token.sh failed: ${result.stderr}');
   return (result.stdout as String).trim();
 }
@@ -101,9 +104,7 @@ class TestUser {
 /// Creates [count] new accounts, each signed in on a device of its own.
 Future<List<TestUser>> createUsers(int count, {String? server}) async {
   final code = await newInviteCode(uses: count);
-  return [
-    for (var i = 0; i < count; i++) await _createUser(code, server),
-  ];
+  return [for (var i = 0; i < count; i++) await _createUser(code, server)];
 }
 
 Future<TestUser> _createUser(String code, String? server) async {

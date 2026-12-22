@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -15,6 +16,11 @@ class DroppingProxy {
   final _client = HttpClient()..autoUncompress = false;
 
   bool Function(http.Request request, int status)? _drop;
+  bool Function(http.Request request)? _refuse;
+  (String, {bool soft})? _ended;
+
+  /// Is given every answer of the server.
+  void Function(http.Request request, String answer)? onAnswer;
 
   /// `METHOD /path status` of everything the server answered.
   final log = <String>[];
@@ -32,6 +38,16 @@ class DroppingProxy {
   void dropNext(bool Function(http.Request request, int status) test) =>
       _drop = test;
 
+  /// Breaks the connection on the next request for which [test] is true, and
+  /// only that one, before the server gets it.
+  void refuseNext(bool Function(http.Request request) test) => _refuse = test;
+
+  /// From now on [token] is refused as unknown. Unlike when a session is ended
+  /// on the server, the device and what waits for it there remain, as when the
+  /// server was restored from a backup.
+  void endSession(String token, {required bool soft}) =>
+      _ended = (token, soft: soft);
+
   /// From now on nothing answers at [url], as when the server is down.
   Future<void> stop() async {
     await _server.close(force: true);
@@ -40,7 +56,33 @@ class DroppingProxy {
 
   Future<void> _handle(HttpRequest incoming) async {
     try {
-      final body = await incoming.fold(<int>[], (all, part) => all..addAll(part));
+      final body = await incoming.fold(
+        <int>[],
+        (all, part) => all..addAll(part),
+      );
+      final request = http.Request(incoming.method, incoming.requestedUri)
+        ..bodyBytes = body;
+      if (_refuse?.call(request) ?? false) {
+        _refuse = null;
+        dropped++;
+        (await incoming.response.detachSocket(writeHeaders: false)).destroy();
+        return;
+      }
+      if (_ended case (final token, :final soft)
+          when incoming.headers.value('authorization') == 'Bearer $token') {
+        incoming.response
+          ..statusCode = 401
+          ..headers.contentType = ContentType.json
+          ..write(
+            jsonEncode({
+              'errcode': 'M_UNKNOWN_TOKEN',
+              'error': 'Invalid access token passed.',
+              'soft_logout': soft,
+            }),
+          );
+        await incoming.response.close();
+        return;
+      }
       final outgoing = await _client.openUrl(
         incoming.method,
         _upstream.resolveUri(
@@ -64,9 +106,8 @@ class DroppingProxy {
         (all, part) => all..addAll(part),
       );
       log.add('${incoming.method} ${incoming.uri.path} ${answer.statusCode}');
+      onAnswer?.call(request, utf8.decode(answerBody, allowMalformed: true));
 
-      final request = http.Request(incoming.method, incoming.requestedUri)
-        ..bodyBytes = body;
       if (_drop?.call(request, answer.statusCode) ?? false) {
         _drop = null;
         dropped++;

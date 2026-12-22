@@ -19,12 +19,31 @@ import 'talk_auth_error.dart';
 export 'store.dart' show TalkStoreError;
 export 'talk_auth_error.dart';
 
+enum SessionState {
+  signedOut,
+  signedIn,
+
+  /// The server no longer accepts this device's session, for example because
+  /// another device ended it or the server was restored from a backup. The
+  /// messages and their keys are still here. [TalkClient.login] as the same
+  /// user continues with them, [TalkClient.logout] deletes them.
+  signedOutByServer,
+}
+
 /// The app's connection to its homeserver: one account on one device.
 ///
 /// Methods that talk to the server throw a [TalkAuthError]. Neither those nor
 /// the logs contain a password, an access token or an invite code.
+///
+/// Calls that change something run one after the other, in the order they were
+/// made. All but [logout] do what [restore] does first, if nobody called it.
 class TalkClient {
-  TalkClient._(this._raw, this._pending, this._http);
+  TalkClient._(this._raw, this._pending, this._http) {
+    _raw.onRejected = () {
+      // The sync may notice that the token is gone before logout() is done.
+      if (!_loggingOut) _updateState();
+    };
+  }
 
   final _SdkClient _raw;
   final PendingRegistrations _pending;
@@ -32,6 +51,15 @@ class TalkClient {
 
   /// Kept here because the SDK forgets its own when a session ends.
   Uri? _server;
+
+  var _sessionState = SessionState.signedOut;
+  final _sessionStates = StreamController<SessionState>.broadcast();
+
+  /// Completes when every call made so far has ended. Never fails.
+  Future<void> _lastCall = Future.value();
+  Future<void>? _restored;
+  Future<void>? _disposed;
+  var _loggingOut = false;
 
   /// Opens the store, without contacting any server. Call [restore] next.
   ///
@@ -91,14 +119,25 @@ class TalkClient {
 
   Stream<matrix.SyncUpdate> get onSync => _raw.onSync.stream;
 
-  /// `@name:server`, or null when signed out.
-  String? get userId => _raw.userID;
+  SessionState get sessionState => _sessionState;
+
+  /// Every change of [sessionState].
+  Stream<SessionState> get onSessionState => _sessionStates.stream;
+
+  /// `@name:server`, or null in [SessionState.signedOut].
+  String? get userId =>
+      _sessionState == SessionState.signedOut ? null : _raw.userID;
 
   /// Finds the server and checks that it answers. Needed before [register] and
-  /// [login], but not before [restore].
-  Future<void> connect(String serverName) => _mapErrors(() async {
+  /// [login], but not before [restore], nor after the server ended the session.
+  ///
+  /// Throws a [StateError] while signed in.
+  Future<void> connect(String serverName) => _exclusive(() async {
+    await _requireNoSession();
     final url = await discoverHomeserver(parseServerAddress(serverName), _http);
-    await _raw.checkHomeserver(url, checkWellKnown: false);
+    // Not with the SDK's client, which would take over the address and so send
+    // it the token of a session.
+    await matrix.MatrixApi(homeserver: url, httpClient: _http).getVersions();
     _server = url;
   });
 
@@ -107,14 +146,17 @@ class TalkClient {
   /// After an error, call it again with the same code: it continues where the
   /// last attempt stopped, also when the account was created but the answer
   /// got lost, and also after a restart of the app.
+  ///
+  /// Throws [OtherAccountOnDevice] in [SessionState.signedOutByServer].
   Future<void> register({
     required String inviteCode,
     required String username,
     required String password,
     required String displayName,
-  }) => _mapErrors(() async {
+  }) => _exclusive(() async {
     final code = inviteCode.trim();
-    final server = _signedOutServer();
+    final server = await _serverForSignIn();
+    if (_raw.rejected) throw OtherAccountOnDevice(_raw.userID!.localpart);
     final api = matrix.MatrixApi(homeserver: server, httpClient: _http);
 
     final account = await _createAccount(api, server, code, username, password);
@@ -132,60 +174,73 @@ class TalkClient {
     );
   });
 
-  Future<void> login(String username, String password) => _mapErrors(() async {
+  /// In [SessionState.signedOutByServer] this continues on the same device,
+  /// with all its messages and keys, and throws [OtherAccountOnDevice] if it is
+  /// another user who signs in.
+  Future<void> login(String username, String password) => _exclusive(() async {
     final api = matrix.MatrixApi(
-      homeserver: _signedOutServer(),
+      homeserver: await _serverForSignIn(),
       httpClient: _http,
     );
+    final keptUser = _raw.rejected ? _raw.userID : null;
     final account = await api.login(
       matrix.AuthenticationTypes.password,
       identifier: matrix.AuthenticationUserIdentifier(user: username.trim()),
       password: password,
+      deviceId: keptUser == null ? null : _raw.deviceID,
       initialDeviceDisplayName: _deviceName,
     );
     api.accessToken = account.accessToken;
-    await _startSession(
-      api,
-      userId: account.userId,
-      deviceId: matrix.DeviceId(account.deviceId),
-    );
+    if (keptUser == null) {
+      await _startSession(
+        api,
+        userId: account.userId,
+        deviceId: matrix.DeviceId(account.deviceId),
+      );
+    } else if (account.userId == keptUser) {
+      await _continueSession(api);
+    } else {
+      _abandonDevice(api);
+      throw OtherAccountOnDevice(keptUser.localpart);
+    }
   });
 
   /// Continues the session in the store and returns whether there was one.
-  /// Works without a connection; the sync starts when the server is back.
+  /// Works without a connection; the sync starts when the server is back. Only
+  /// then does it show if the server still accepts the session.
   ///
-  /// Throws [SessionUnreadable], after which this client is closed. The store
-  /// is left as it was.
-  Future<bool> restore() async {
-    if (_raw.isLogged()) return true;
-    _raw.keepStore = true;
-    try {
-      await _raw.init(waitForFirstSync: false);
-    } catch (_) {
-      await dispose();
-      throw const SessionUnreadable();
-    } finally {
-      _raw.keepStore = false;
-    }
-    _server = _raw.homeserver ?? _server;
-    return _raw.isLogged();
-  }
+  /// Throws [SessionUnreadable] or [EncryptionUnavailable], after which this
+  /// client is closed. The store is left as it was.
+  Future<bool> restore() => _exclusive(() async {
+    await _ensureRestored();
+    return _raw.userID != null;
+  });
 
-  /// Signs out and deletes everything this device has stored of the account.
+  /// Signs out and deletes everything this device has stored of the account,
+  /// and of sign-ups that were not finished.
   ///
   /// Without a connection the server can't be told, and goes on listing this
-  /// device; what is stored here is deleted all the same.
-  Future<void> logout() async {
+  /// device; what is stored here is deleted all the same. That is also so when
+  /// called before [restore], which is the way out of [SessionUnreadable].
+  Future<void> logout() => _exclusive(() async {
+    if (_raw.closed) throw StateError('closed');
+    _loggingOut = true;
     try {
-      await _raw.logout();
+      if (_raw.isLogged()) {
+        await _raw.logout();
+      } else {
+        await _raw.clear(reason: matrix.SessionClearReason.logout);
+      }
     } on Exception {
       // The SDK has emptied the store before passing on the server's error.
+    } finally {
+      _loggingOut = false;
+      await _pending.clear();
     }
-    await _pending.clear();
-  }
+  });
 
   Future<void> setProfile({String? displayName, Uint8List? avatar}) =>
-      _mapErrors(() async {
+      _exclusive(() async {
         if (displayName != null) {
           await _raw.setProfileField(_raw.userID!, 'displayname', {
             'displayname': displayName,
@@ -198,15 +253,81 @@ class TalkClient {
         }
       });
 
-  /// Stops syncing and closes the store. The account stays signed in.
-  Future<void> dispose() async {
-    await _raw.dispose();
+  /// Stops syncing and closes the store. The account stays signed in. A call
+  /// that is still running fails, as without a connection.
+  Future<void> dispose() => _disposed ??= _dispose();
+
+  Future<void> _dispose() async {
     _http.close();
+    // The SDK deletes the store if it is closed while a session starts.
+    await _lastCall;
+    await _raw.dispose();
+    await _sessionStates.close();
   }
 
-  Uri _signedOutServer() {
-    // The server would create the account or device before the SDK refuses.
+  /// Runs [action] when the calls before it have ended.
+  Future<T> _exclusive<T>(Future<T> Function() action) {
+    final result = _lastCall.then((_) async {
+      if (_disposed != null) throw StateError('closed');
+      try {
+        return await _mapErrors(action);
+      } finally {
+        _updateState();
+      }
+    });
+    _lastCall = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  void _updateState() {
+    final state = _raw.rejected
+        ? SessionState.signedOutByServer
+        // A session that could not be opened is not one.
+        : _raw.isLogged() && !_raw.closed
+        ? SessionState.signedIn
+        : SessionState.signedOut;
+    if (state == _sessionState || _disposed != null) return;
+    _sessionState = state;
+    _sessionStates.add(state);
+  }
+
+  /// Also fails again when it did: the client is closed then.
+  Future<void> _ensureRestored() => _restored ??= _restore();
+
+  Future<void> _restore() async {
+    try {
+      await _raw.init(
+        waitForFirstSync: false,
+        onInitStateChanged: _requireEncryption,
+      );
+      if (_raw.userID == null) return;
+      _server = _raw.homeserver;
+      // The app may have been closed before the sign-in could do it.
+      await _pending.clear();
+    } catch (e) {
+      await _raw.dispose();
+      if (_cause(e) is EncryptionUnavailable) throw _cause(e);
+      throw const SessionUnreadable();
+    }
+  }
+
+  /// Without encryption the SDK would go on, send everything readable and
+  /// overwrite this device's keys in the store. This stops it before that.
+  void _requireEncryption(matrix.InitState state) {
+    if (state == matrix.InitState.settingUpEncryption &&
+        _raw.encryption == null) {
+      throw const EncryptionUnavailable();
+    }
+  }
+
+  Future<void> _requireNoSession() async {
+    await _ensureRestored();
     if (_raw.isLogged()) throw StateError('already signed in');
+  }
+
+  Future<Uri> _serverForSignIn() async {
+    // The server would create the account or device before the SDK refuses.
+    await _requireNoSession();
     return _server ?? (throw StateError('connect() was not called'));
   }
 
@@ -313,12 +434,12 @@ class TalkClient {
   ) async {
     final pending = await _pending.find(server, code);
     if (pending == null) return;
-    // The change itself may have been interrupted, so any of these can be the
-    // account's password now.
-    final current = {password, ?pending.nextPassword, pending.password};
-    if (current.length == 1) return;
-    await _pending.setNextPassword(server, code, password);
-    for (final old in current.toList().reversed) {
+    // Any change may have been interrupted, before or after the server made it,
+    // so each of these can be the account's password now.
+    final candidates = {...pending.laterPasswords.reversed, pending.password};
+    if (candidates.length == 1 && candidates.contains(password)) return;
+    await _pending.addPassword(server, code, password);
+    for (final old in candidates) {
       try {
         await api.changePassword(
           password,
@@ -342,6 +463,7 @@ class TalkClient {
     required matrix.UserId userId,
     required matrix.DeviceId deviceId,
   }) async {
+    _raw.startingNew = true;
     try {
       await _raw.init(
         newToken: api.accessToken,
@@ -349,19 +471,75 @@ class TalkClient {
         newHomeserver: api.homeserver,
         newDeviceID: deviceId,
         newDeviceName: _deviceName,
+        onInitStateChanged: _requireEncryption,
       );
-      if (!_raw.encryptionEnabled) {
-        await _raw.clear();
-        throw const EncryptionUnavailable();
-      }
     } catch (_) {
-      // Not to leave a device behind that nobody can use. Its token is gone
-      // from the store by now.
-      unawaited(api.logout().then((_) {}, onError: (_) {}));
+      // Its token is gone from the store by now.
+      _abandonDevice(api);
       rethrow;
+    } finally {
+      _raw.startingNew = false;
     }
     await _pending.clear();
   }
+
+  /// Continues the session that the server had ended, on the same device: the
+  /// message keys stay, and others go on encrypting to the identity they know.
+  ///
+  /// After an error it can be tried again. The device is not removed from the
+  /// server then, which would delete the messages waiting for it there.
+  Future<void> _continueSession(matrix.MatrixApi api) async {
+    final userId = _raw.userID!;
+    final deviceId = _raw.deviceID!;
+    final olm = _raw.encryption?.olmManager;
+    if (olm == null || !olm.enabled) throw const EncryptionUnavailable();
+    // The SDK publishes these for a new device only, but the server may have
+    // deleted them with the old session.
+    await api.uploadKeys(
+      deviceKeys: matrix.MatrixDeviceKeys.fromJson(
+        olm.signJson({
+          'user_id': userId,
+          'device_id': deviceId,
+          'algorithms': [
+            matrix.AlgorithmTypes.olmV1Curve25519AesSha2,
+            matrix.AlgorithmTypes.megolmV1AesSha2,
+          ],
+          'keys': {
+            'curve25519:$deviceId': olm.identityKey,
+            'ed25519:$deviceId': olm.fingerprintKey,
+          },
+        }),
+      ),
+    );
+    // A server restored from a backup may not know the stored filter, and then
+    // refuses every sync.
+    await _raw.database.storeSyncFilterId(
+      await api.defineFilter(userId, _raw.syncFilter),
+    );
+
+    _raw.rejected = false;
+    try {
+      await _raw.init(
+        newToken: api.accessToken,
+        newUserID: userId,
+        newHomeserver: api.homeserver,
+        newDeviceID: deviceId,
+        newDeviceName: _deviceName,
+        newOlmAccount: _raw.encryption!.pickledOlmAccount,
+        onInitStateChanged: _requireEncryption,
+      );
+    } catch (_) {
+      _raw.rejected = true;
+      rethrow;
+    }
+    // Off since the session was rejected.
+    _raw.backgroundSync = true;
+  }
+
+  /// Not to leave a device behind that nobody can use, if the server can be
+  /// told.
+  static void _abandonDevice(matrix.MatrixApi api) =>
+      unawaited(api.logout().then((_) {}, onError: (_) {}));
 
   static final _deviceName = switch (Platform.operatingSystem) {
     'android' => 'Novrin Talk on Android',
@@ -373,10 +551,12 @@ class TalkClient {
     try {
       return await action();
     } catch (e) {
-      // ClientInitException has the access token in a field.
-      final cause = e is matrix.ClientInitException ? e.originalException : e;
+      final cause = _cause(e);
       throw switch (cause) {
-        TalkAuthError() || Error() || DatabaseException() => cause,
+        TalkAuthError() ||
+        TalkStoreError() ||
+        Error() ||
+        DatabaseException() => cause,
         matrix.MatrixException() => mapAuthError(cause),
         // No connection, no answer in time, or an answer that isn't Matrix,
         // such as the error page of a proxy in front of the server.
@@ -384,25 +564,64 @@ class TalkClient {
       };
     }
   }
+
+  /// ClientInitException has the access token in a field.
+  static Object _cause(Object error) =>
+      error is matrix.ClientInitException ? error.originalException : error;
 }
 
+/// The SDK empties the store whenever a session fails to start or the server
+/// rejects it, and with it the only copy of the account's message keys. This
+/// one does so only for a new session, which has none yet, and at logout.
 class _SdkClient extends matrix.Client {
   _SdkClient(
     super.clientName, {
     required super.database,
     required http.Client super.httpClient,
     super.logLevel,
-  });
+  }) : super(onSoftLogout: (client) => (client as _SdkClient)._reject());
 
-  /// The SDK empties the store when it fails to start a session. For a stored
-  /// one that would delete the account's only copy of its message keys.
-  bool keepStore = false;
+  /// Whether the session being started is a new one.
+  bool startingNew = false;
+
+  /// Whether the server has ended the session. Everything but the sync goes on
+  /// as before, so the messages stay readable.
+  bool rejected = false;
+  void Function()? onRejected;
+
+  bool closed = false;
+
+  @override
+  bool isLogged() => super.isLogged() && !rejected;
 
   @override
   Future<void> clear({
     matrix.SessionClearReason reason = matrix.SessionClearReason.unspecified,
   }) async {
-    if (keepStore && reason == matrix.SessionClearReason.initFailed) return;
-    await super.clear(reason: reason);
+    switch (reason) {
+      case matrix.SessionClearReason.unknownToken:
+      case matrix.SessionClearReason.softLogoutRefreshFailed:
+        await _reject();
+      case matrix.SessionClearReason.initFailed when !startingNew:
+        return;
+      default:
+        await super.clear(reason: reason);
+        rejected = false;
+    }
+  }
+
+  Future<void> _reject() async {
+    if (!isLogged()) return;
+    rejected = true;
+    await abortSync();
+    // Otherwise init() would refuse to continue the session later.
+    onLoginStateChanged.add(matrix.LoginState.loggedOut);
+    onRejected?.call();
+  }
+
+  @override
+  Future<void> dispose({bool closeDatabase = true}) {
+    closed = true;
+    return super.dispose(closeDatabase: closeDatabase);
   }
 }
