@@ -325,7 +325,11 @@ def probe():
     boss = matrix("13040/_matrix/client/v3/login", {"type": "m.login.password", "user": "boss", "password": password})
     room = matrix("13040/_matrix/client/v3/createRoom", {}, boss["access_token"])["room_id"]
     openid = matrix(f"13040/_matrix/client/v3/user/@boss:{NAME}/openid/request_token", {}, boss["access_token"])
-    call = matrix("13041/sfu/get", {"room": room, "openid_token": openid, "device_id": boss["device_id"]})
+    for _ in range(20):  # LiveKit takes a room only about 7 seconds after it started
+        call = matrix("13041/sfu/get", {"room": room, "openid_token": openid, "device_id": boss["device_id"]})
+        if "jwt" in call:
+            break
+        time.sleep(1)
     check("jwt" in call, "lk-jwt-service reaches Synapse and LiveKit through it", call)
 
 
