@@ -152,6 +152,31 @@ class _StubbornFile extends Fake implements File {
       throw const FileSystemException('stubborn');
 }
 
+/// What flutter_secure_storage 11.2.0 reports on Android: always this code, and
+/// the Java stack trace as details.
+PlatformException androidError(List<String> causes) => PlatformException(
+  code: 'Exception encountered',
+  message: causes.first.split(': ').skip(1).join(': '),
+  details:
+      '${causes.join('\n\tat android.os.Handler.dispatchMessage'
+      '(Handler.java:106)\n\t... 12 more\nCaused by: ')}\n\t... 9 more\n',
+);
+
+/// The plugin gives any InvalidKeyException this message, also that of a
+/// keystore that is locked.
+const _invalidKey =
+    'java.lang.Exception: Key mismatch after algorithm change (Invalid key, '
+    'key type incompatible with cipher). Enable migrateOnAlgorithmChange=true '
+    'to preserve data, or resetOnError=true to delete.';
+
+/// The key that wraps the plugin's own was replaced.
+final wrappingKeyLost = androidError([
+  _invalidKey,
+  'java.security.InvalidKeyException: Failed to unwrap key',
+  'javax.crypto.BadPaddingException',
+  'android.security.KeyStoreException: Invalid argument',
+]);
+
 /// Another process that holds the lock on [path] until it is killed.
 Future<Process> holdLockElsewhere(String path) async {
   final process = await Process.start(
@@ -826,6 +851,152 @@ void main() {
         (_) => throw PlatformException(code: 'Libsecret error'),
       );
       await expectLater(SecureStorageKeyProvider().delete(), unavailable);
+    });
+
+    group('on Android,', () {
+      /// Fails like the plugin: before every call it unwraps its own key, so
+      /// while that throws [error] a deletion fails too, unless it may reset.
+      void failWith(PlatformException error) {
+        var broken = true;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          final arguments = call.arguments as Map;
+          if (broken) {
+            if ((arguments['options'] as Map)['resetOnError'] != 'true') {
+              throw error;
+            }
+            keystore.clear();
+            broken = false;
+          }
+          final name = arguments['key'] as String;
+          switch (call.method) {
+            case 'read':
+              return keystore[name];
+            case 'write':
+              keystore[name] = arguments['value'] as String;
+            case 'delete':
+              keystore.remove(name);
+          }
+          return null;
+        });
+      }
+
+      Future<void> delete() =>
+          deleteTalkStore('alice', SecureStorageKeyProvider(), directory: dir);
+
+      Future<void> storeWithTable() async {
+        final database = await open(SecureStorageKeyProvider());
+        await database.execute('CREATE TABLE t (v TEXT)');
+        await database.close();
+      }
+
+      final unreadable = {
+        'the wrapping key was replaced': wrappingKeyLost,
+        'the same, reported directly': androidError([
+          _invalidKey.replaceFirst(
+            'Invalid key, key type incompatible with cipher',
+            'Bad padding, wrong key for cipher algorithm',
+          ),
+          'javax.crypto.BadPaddingException',
+        ]),
+        'the wrapping key is gone for good': androidError([
+          _invalidKey,
+          'android.security.keystore.KeyPermanentlyInvalidatedException: '
+              'Key permanently invalidated',
+        ]),
+        'the value does not fit the key': androidError([
+          'javax.crypto.AEADBadTagException: error:1e000065:Cipher '
+              'functions:OPENSSL_internal:BAD_DECRYPT',
+        ]),
+      };
+      for (final MapEntry(key: reason, value: error) in unreadable.entries) {
+        test('$reason: typed, kept by opening, can be deleted', () async {
+          await storeWithTable();
+          final before = filesOnDisk();
+          final stored = {...keystore};
+          failWith(error);
+
+          await expectLater(
+            open(SecureStorageKeyProvider()),
+            throwsA(
+              isA<StoreKeyUnreadable>().having(
+                (e) => e.message,
+                'message',
+                allOf(contains('Nothing was deleted'), contains('restart')),
+              ),
+            ),
+          );
+          expect(filesOnDisk(), before);
+          expect(keystore, stored);
+
+          await delete();
+          expect(filesOnDisk(), isEmpty);
+          expect(keystore, isEmpty);
+          final database = await open(SecureStorageKeyProvider());
+          expect(await database.rawQuery('SELECT * FROM sqlite_master'), []);
+          await database.close();
+        });
+      }
+
+      test(
+        'without a store an unreadable key is not replaced either',
+        () async {
+          keystore['talk_store_key'] = 'unreadable';
+          failWith(wrappingKeyLost);
+          await expectLater(
+            open(SecureStorageKeyProvider()),
+            throwsA(isA<StoreKeyUnreadable>()),
+          );
+          expect(filesOnDisk(), isEmpty);
+          expect(keystore, {'talk_store_key': 'unreadable'});
+        },
+      );
+
+      final unavailable = {
+        'the phone is locked': androidError([
+          _invalidKey,
+          'android.security.keystore.UserNotAuthenticatedException: '
+              'User not authenticated',
+        ]),
+        'the keystore service fails': androidError([
+          _invalidKey,
+          'java.security.InvalidKeyException: Keystore operation failed',
+          'android.security.KeyStoreException: System error',
+        ]),
+        'unwrapping fails for an unknown reason': androidError([
+          _invalidKey,
+          'java.security.InvalidKeyException: Failed to unwrap key',
+          'javax.crypto.IllegalBlockSizeException',
+          'android.security.KeyStoreException: Unknown error',
+        ]),
+        'the keystore cannot be loaded': androidError([
+          'java.security.UnrecoverableKeyException: Failed to obtain '
+              'information about key',
+          'android.security.KeyStoreException: System error',
+        ]),
+        'only a message names the error': androidError([
+          'java.lang.Exception: no javax.crypto.BadPaddingException',
+        ]),
+        'there is no stack trace': PlatformException(
+          code: 'Exception encountered',
+          message: 'javax.crypto.BadPaddingException',
+        ),
+      };
+      for (final MapEntry(key: reason, value: error) in unavailable.entries) {
+        test('$reason: unavailable, nothing is deleted', () async {
+          await storeWithTable();
+          final before = filesOnDisk();
+          final stored = {...keystore};
+          failWith(error);
+
+          final refused = throwsA(isA<KeystoreUnavailable>());
+          await expectLater(open(SecureStorageKeyProvider()), refused);
+          await expectLater(delete(), refused);
+          await expectLater(SecureStorageKeyProvider().delete(), refused);
+
+          expect(filesOnDisk(), before);
+          expect(keystore, stored);
+        });
+      }
     });
 
     test('Android never wipes or rewrites the key after an error', () {
