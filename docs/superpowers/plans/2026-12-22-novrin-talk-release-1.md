@@ -20,6 +20,7 @@
 - No Google push: Android uses a foreground-service sync connection.
 - Federation off; open registration off; registration only with single-use tokens; `/_synapse/admin` never on the public site.
 - Secrets (Synapse macaroon/registration secrets, Postgres password, LiveKit key/secret, TURN secret) generated on the server into `/var/lib/novrin-talk/secrets/` mode 0600; never in the repo, images or logs.
+- Material widgets come from `package:material_ui/material_ui.dart`, not `package:flutter/material.dart` (Flutter 3.50.4).
 - Containers publish on 127.0.0.1 only, except LiveKit media (TCP 7881, UDP 50100–50200) and coturn (3478 UDP/TCP).
 - User does all sudo, router changes, logins and keystore handling. Android signing keystore reaches CI only as GitHub secrets the user sets.
 - Commits end with `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`.
@@ -96,6 +97,7 @@ server/
 - `class TalkClient { static Future<TalkClient> open({String name='novrin_talk', StoreKeyProvider? keys}); Future<void> connect(String serverName); Future<void> register({required String inviteCode, required String username, required String password, required String displayName}); Future<void> login(String username, String password); Future<bool> restore(); Future<void> logout(); Future<void> setProfile({String? displayName, Uint8List? avatar}); matrix.Client get raw; Stream<SyncUpdate> get onSync; String? get userId; }`
 - `sealed class TalkAuthError implements Exception` with `InviteUsed`, `InviteExpired`, `InviteInvalid`, `UsernameTaken`, `WrongPassword`, `ServerUnreachable`; `TalkAuthError mapAuthError(MatrixException e)`.
 
+- [ ] Release builds need network access: add `android.permission.INTERNET` to `app/android/app/src/main/AndroidManifest.xml` and `com.apple.security.network.client` to both macOS entitlements files; pin both in `platform_identity_test.dart`.
 - [ ] Unit test `invite_errors_test.dart`: `mapAuthError` maps Synapse responses for used token, expired token, unknown token, `M_USER_IN_USE`, `M_FORBIDDEN` on login, to the classes above. FAIL → implement → PASS.
 - [ ] Integration test `auth_test.dart` (runs with `--dart-define=TALK_TEST_SERVER=http://127.0.0.1:8008`, token from env): register with fresh token → `userId == '@<name>:localhost'`; logout; login → same userId; new `TalkClient.open` + `restore()` → true and same deviceId; reusing the token → `InviteUsed`.
 - [ ] Register uses the UIA flow `m.login.registration_token` then `m.login.dummy`. Run on Linux desktop (`flutter test integration_test -d linux`) → PASS. Commit.
@@ -162,9 +164,10 @@ server/
 
 **Files:** `server/quadlets/{novrin-talk.network,novrin-talk-postgres.container,novrin-talk-synapse.container,novrin-talk-livekit.container,novrin-talk-lkjwt.container,novrin-talk-coturn.container}`, `server/templates/*`, `server/render.py`, `server/install.sh`, `server/bin/talk-admin`, `server/tests/test_render.py`, `server/README.md`.
 
-**Interfaces:** `render.py --server-name NAME --secrets DIR --out DIR` renders templates; `install.sh` (root): checks Podman/Caddy, generates missing secrets (never overwrites), renders, installs quadlets to `/etc/containers/systemd/`, Caddy site to `/etc/caddy/Caddyfile.d/novrin-talk.caddy` (or imports from existing Caddyfile — check how Novrin Server's Caddy includes sites first), opens firewalld ports, starts units, prints router forwards, and adds `/var/lib/novrin-talk` (Postgres dump via `ExecStartPre` hook + media store) to the existing nightly restic backup paths. `talk-admin invite [--uses 1] [--days 7]`, `talk-admin invites`, `talk-admin revoke CODE`, `talk-admin reset-password USER` — via admin API on 127.0.0.1 with admin token from secrets.
+**Interfaces:** `render.py --server-name NAME --secrets DIR --out DIR` renders templates; `install.sh --server-name NAME` (root; required, no default, the only place the name is set; refuses to change the name of an existing install): checks Podman/Caddy, generates missing secrets (never overwrites), renders, installs quadlets to `/etc/containers/systemd/`, Caddy site to `/etc/caddy/Caddyfile.d/novrin-talk.caddy` (or imports from existing Caddyfile — check how Novrin Server's Caddy includes sites first), opens firewalld ports, starts units, prints router forwards, and adds `/var/lib/novrin-talk` (Postgres dump via `ExecStartPre` hook + media store) to the existing nightly restic backup paths. `talk-admin invite [--uses 1] [--days 7]`, `talk-admin invites`, `talk-admin revoke CODE`, `talk-admin reset-password USER` — via admin API on 127.0.0.1 with admin token from secrets.
 
 - [ ] `test_render.py`: rendered Caddy site for the public name has no `/_synapse/admin` route and answers `/.well-known/matrix/client` with `m.homeserver` and `org.matrix.msc4143.rtc_foci` → `livekit` `livekit_service_url`; homeserver.yaml has registration tokens required, federation off, `max_upload_size: 100M`; no secret value appears in any file outside the secrets dir; rerender keeps existing secrets. FAIL → implement → PASS.
+- [ ] `talk-admin backup FILE` / `talk-admin restore FILE`: Postgres dump, media store, Synapse signing key and secrets in one 0600 archive that restores on another machine. Test with containers: back up, restore into an empty stack, same user logs in and media bytes match.
 - [ ] CI: `caddy validate` and `python3 -m unittest server/tests` in `ci.yml`.
 - [ ] Check before install (read-only, on novrin): current Caddy config and what serves 443; `novrin-server list`. Record findings in server/README.
 - [ ] Commit. (Install happens in Task 12 by the user.)
@@ -186,13 +189,15 @@ server/
 **Interfaces:** `Future<UpdateInfo?> checkForUpdate(String currentVersion)` against `https://api.github.com/repos/efunnuga-bamidele/novrin-talk/releases/latest`; `bool isNewer(String a, String b)` semver.
 
 - [ ] Unit: `isNewer('1.0.1','1.0.0')`, not newer for equal/older/pre-release; network failure → null, no crash.
+- [ ] Replace the template's debug-key release signing in `app/android/app/build.gradle.kts` and the default launcher icons.
 - [ ] `release.yml` on `v*.*.*` tags: Android APK signed from secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (user sets them; if absent the job fails loudly, no unsigned fallback); Linux tarball + RPM; macOS unsigned `.zip` on `macos-latest`; `TALK_SERVER` from an optional repo variable; unset means the first-run server field is empty, so public builds do not reveal the home address. Original app icon (speech-glass emblem, Novrin colours).
 - [ ] Commit.
 
 ### Task 12: Deploy and acceptance
 
 - [ ] Create GitHub repo `efunnuga-bamidele/novrin-talk` (public), push, CI green.
-- [ ] User: runs `sudo server/install.sh` in Konsole; sets router forwards (TCP 80/443/7881, UDP 50100–50200, UDP/TCP 3478); creates admin account via `talk-admin`. Check `https://talk.example.org/_matrix/client/versions` from mobile data → 200; `/_synapse/admin` from public → 404.
+- [ ] STOP: before any real account exists, ask the user to confirm the server name (own domain, a separate DuckDNS name for chat, or the planned sub-name, which shares its IP with the home VPN name so chat could not later move host alone). Permanent once accounts exist.
+- [ ] User: runs `sudo server/install.sh --server-name <name>` in Konsole; sets router forwards (TCP 80/443/7881, UDP 50100–50200, UDP/TCP 3478); creates admin account via `talk-admin`. Check `https://talk.example.org/_matrix/client/versions` from mobile data → 200; `/_synapse/admin` from public → 404.
 - [ ] Build Linux app and Android APK with `TALK_SERVER=talk.example.org`; install APK via adb on the user's phone.
 - [ ] Acceptance (user + second account): sign up with invite; DM + group; text/reply/edit/delete/reaction; ticks reach read; photo, file, voice note; link Linux as second device via QR and see history; phone locked + app swiped away → notification arrives; reboot phone → notifications still arrive; 1:1 voice + video call and a 3-way group call phone (mobile data) ↔ Linux; tablet layout two-pane.
 - [ ] Tag `v1.0.0`; write results to shared notes; open follow-up list for releases 2–4.
