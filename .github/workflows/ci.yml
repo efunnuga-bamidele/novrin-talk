@@ -43,7 +43,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +54,34 @@ jobs:
 
       - name: Smoke test
         run: server/dev/smoke.sh
+
+      # Cloned from the official repository rather than through a third-party
+      # action; the revision check fails the job if the tag has moved.
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" \
+            https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_REVISION"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Get packages
+        working-directory: app
+        run: flutter pub get --enforce-lockfile
+
+      # Rust builds the encryption library, the rest the Linux app. rustup is
+      # part of the runner image.
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake \
+            libgl1-mesa-dri libgtk-3-dev libsecret-1-dev ninja-build \
+            pkg-config xvfb
+          rustup toolchain install stable --profile minimal
+
+      # Prints no invite codes, passwords or access tokens; auth_test.dart
+      # checks that.
+      - name: Integration tests
+        run: app/tool/integration_test.sh
 
       # Synapse and Postgres do not log passwords or access tokens.
       - name: Container logs
