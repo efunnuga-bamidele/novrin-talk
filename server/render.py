@@ -5,7 +5,7 @@ Usage: render.py --server-name NAME --secrets DIR --out DIR [--set KEY=VALUE ...
 
 Writes OUT/quadlets, OUT/conf (goes to /etc/novrin-talk), OUT/novrin-talk.caddyfile and the firewall
 policy OUT/novrin-talk-policy.xml. Creates the secrets that are missing in the secrets
-directory, mode 0600, and never changes one that exists.
+directory, mode 0600, and never changes the value of one that exists.
 --set overrides a value of DEFAULTS; the tests use it, install.sh does not.
 """
 import argparse
@@ -49,6 +49,10 @@ def valid_name(name):
     return len(name) <= 253 and re.fullmatch(rf"({LABEL}\.)+[a-z]([a-z0-9-]*[a-z0-9])", name) is not None
 
 
+# What lkjwt.yaml had before: it let the holder of as_token act as any user, admins included.
+EVERY_USER = 'namespaces:\n  users:\n    - exclusive: false\n      regex: ".*"\n'
+
+
 def new_secrets():
     hexkey = lambda: secrets.token_hex(32)
     signing = base64.b64encode(secrets.token_bytes(32)).decode().rstrip("=")
@@ -58,14 +62,13 @@ def new_secrets():
                         f'form_secret: "{hexkey()}"\nsigning_key: "ed25519 a_{secrets.token_hex(2)} {signing}"\n',
         "postgres.env": f"POSTGRES_PASSWORD={password}\nPGPASSWORD={password}\n",
         "livekit.keys": f"novrin-talk: {hexkey()}\n",
+        # No namespace: lk-jwt-service 0.11.0 acts as a user only to look after a delayed "I left the call" event
+        # that a client hands over (delay_id, delegate_delayed_leave). The Talk app looks after its own.
         "lkjwt.yaml": f'''id: lk-jwt-service
 as_token: "{hexkey()}"
 hs_token: "{hexkey()}"
 sender_localpart: _lk_jwt_service
-namespaces:
-  users:
-    - exclusive: false
-      regex: ".*"
+namespaces: {{}}
 url: null
 io.element.msc4502.scopes: ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
 io.element.msc4512.proxy_prefix: "rtc/livekit"
@@ -79,7 +82,10 @@ def write_secrets(directory, values):
     for name, text in new_secrets().items():
         target = directory / name
         if target.exists():
-            continue
+            old = target.read_text() if name == "lkjwt.yaml" else ""
+            if EVERY_USER not in old:
+                continue
+            text = old.replace(EVERY_USER, "namespaces: {}\n")
         tmp = directory / f".{name}.tmp"
         tmp.unlink(missing_ok=True)
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:

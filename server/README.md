@@ -94,6 +94,9 @@ Remove the router forwards yourself.
   this keeps it from reaching the internet or the home network. On this machine, the firewalld policy
   `novrin-talk` lets the containers reach name lookups and Caddy's port 8009, which has only the three
   paths lk-jwt-service needs, and nothing else. Port 8009 hangs up on everybody else.
+- lk-jwt-service cannot act as a user. With its token somebody who took it over can still ask Synapse whether a
+  user is in a room whose id they know, act as the powerless account `_lk_jwt_service`, and hand out call tokens.
+  The price: it cannot look after a client's delayed "I left the call" event, so clients do that themselves.
 - Bodies are limited to 2 MiB. Uploads may have 100 MB, after Synapse has accepted the token; each person
   may upload 5 GB a day and 50 GB in 30 days.
 - No HTTP/3 on 8443: SELinux does not let Caddy take 8443/udp, and Caddy would then not start.

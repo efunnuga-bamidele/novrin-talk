@@ -400,6 +400,10 @@ def main():
         check(curl(f"/livekit/sfu/rtc/validate?access_token={jwt}")[0] == 200, "LiveKit accepts it on the public port")
         check(curl("/livekit/sfu/rtc/validate?access_token=x")[0] == 401, "LiveKit refuses a wrong one")
         check(ask(openid | {"access_token": "x"})[0] == 401, "no call token for a wrong identity")
+        service = re.search(r'as_token: "(\w+)"', run("podman", "unshare", "cat", one.state / "secrets/lkjwt.yaml").stdout).group(1)
+        for who, path in (("boss", "/_synapse/admin/v2/users"), ("ann", "/_matrix/client/v3/account/whoami")):
+            said = run("curl", "-sS", "-H", f"Authorization: Bearer {service}", f"http://127.0.0.1:{SYNAPSE}{path}?user_id=@{who}:{NAME}").stdout
+            check("cannot masquerade" in said, f"lk-jwt-service cannot act as {who}", said[:200])
         # The caller names the server to ask. Nothing in the stack may reach one outside it.
         started = time.time()
         check(ask(openid | {"matrix_server_name": "matrix.org"})[0] >= 400, f"no call token for another server ({time.time() - started:.1f} s)")

@@ -252,6 +252,12 @@ def rename_database(old, new):
     sql("postgres", f"ALTER DATABASE {old} RENAME TO {new}")
 
 
+def no_other_users(path):
+    """Older backups let whoever has lk-jwt-service's token act as any user, admins included (see render.py)."""
+    text = path.read_text()
+    path.write_text(re.sub(r'^namespaces:\n  users:\n    - exclusive: false\n      regex: "\.\*"\n', "namespaces: {}\n", text, flags=re.M))
+
+
 def swap(work, undo):
     """Put the restored database, keys and media in place. UNDO gets the way back, step by step."""
     def move(source, target):
@@ -325,6 +331,7 @@ def cmd_restore(args):
             for name in ("db.dump", *(f"secrets/{n}" for n in SECRET_FILES)):
                 if (work / name).is_symlink() or not (work / name).is_file():
                     die(f"the backup is damaged: {name} is missing")
+            no_other_users(work / "secrets/lkjwt.yaml")
             sql("postgres", "DROP DATABASE IF EXISTS synapse_restore")
             sql("postgres", "DROP DATABASE IF EXISTS synapse_before")
             sql("postgres", "CREATE DATABASE synapse_restore ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")

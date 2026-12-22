@@ -6,6 +6,8 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -46,6 +48,23 @@ class Render(unittest.TestCase):
         before = {p.name: p.read_bytes() for p in (self.dir / "secrets").iterdir()}
         self.assertEqual(render(self.dir).returncode, 0)
         self.assertEqual(before, {p.name: p.read_bytes() for p in (self.dir / "secrets").iterdir()})
+
+    def test_call_service_cannot_act_as_users(self):
+        """Also not after an update of a server, or from a backup, that still has the old registration."""
+        path = self.dir / "secrets/lkjwt.yaml"
+        new = path.read_text()
+        self.assertIn("\nnamespaces: {}\n", new)
+        old = new.replace("namespaces: {}\n", 'namespaces:\n  users:\n    - exclusive: false\n      regex: ".*"\n')
+        path.write_text(old)
+        self.assertEqual(render(self.dir).returncode, 0)
+        self.assertEqual(path.read_text(), new)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        path.write_text(old)
+        talk_admin = SourceFileLoader("talk_admin", str(SERVER / "bin/talk-admin"))
+        module = module_from_spec(spec_from_loader("talk_admin", talk_admin))
+        talk_admin.exec_module(module)
+        module.no_other_users(path)
+        self.assertEqual(path.read_text(), new)
 
     def test_bad_names_are_refused(self):
         for bad in ("", "localhost", "192.0.2.7", "Talk.example.org", "talk.example.org:8443", "a.b {", "a.b\nc.d", "-a.org"):
