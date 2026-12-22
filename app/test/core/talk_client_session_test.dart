@@ -199,4 +199,33 @@ void main() {
       expect(await keptAfterRefusal(), 1);
     });
   });
+
+  test('a server has to name a version that the app supports', () async {
+    final client = await open();
+    for (final answer in [
+      <String, Object?>{},
+      {'versions': null},
+      {'versions': 'v1.11'},
+      {
+        'versions': [1],
+      },
+      {'versions': <String>[]},
+      {
+        'versions': ['r0.6.1', 'v9.1'],
+      },
+      ['v1.11'],
+      null,
+    ]) {
+      answers['/versions'] = (_) => json(200, answer);
+      await expectLater(
+        client.connect('example.org'),
+        throwsA(isA<ServerUnreachable>()),
+        reason: '$answer',
+      );
+    }
+    await expectLater(client.login('ada', 'password'), throwsStateError);
+
+    answers.clear();
+    await client.connect('example.org');
+  });
 }

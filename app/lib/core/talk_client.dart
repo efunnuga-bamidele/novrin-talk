@@ -143,9 +143,20 @@ class TalkClient {
     if (_raw.rejected) await _requireOwnServer(url);
     // Not with the SDK's client, which would take over the address and so send
     // it the token of a session.
-    await matrix.MatrixApi(homeserver: url, httpClient: _http).getVersions();
+    final api = matrix.MatrixApi(homeserver: url, httpClient: _http);
+    if (!await _supportsVersionOf(api)) throw const ServerUnreachable();
     _server = url;
   });
+
+  static Future<bool> _supportsVersionOf(matrix.MatrixApi api) async {
+    try {
+      final answer = await api.getVersions();
+      return answer.versions.any(matrix.Client.supportedVersions.contains);
+    } on TypeError {
+      // JSON, but not what a Matrix server answers.
+      return false;
+    }
+  }
 
   /// Creates an account with a single-use [inviteCode] and signs in.
   ///
