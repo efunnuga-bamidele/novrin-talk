@@ -43,6 +43,7 @@ ChatSummary row(String id, int ts, {int unread = 0}) => ChatSummary(
 
 void main() {
   groupState();
+  leavingAdmins();
   powerLevels();
   feed();
   previews();
@@ -52,7 +53,7 @@ void groupState() {
   test('the creator is an admin for good from room version 12 on', () {
     final state = group();
     expect(state.isAdmin(ada), isTrue);
-    expect(state.isLastAdmin(ada), isTrue);
+    expect(state.adminsBesides(ada), isEmpty);
     expect(
       () => state.withAdmin(const {}, ada, admin: false),
       throwsA(isA<CreatorStaysAdmin>()),
@@ -94,6 +95,36 @@ void groupState() {
           group(version: '11', joined: [bea]).withAdmin(two, bea, admin: false),
       throwsA(isA<LastAdmin>()),
     );
+  });
+}
+
+void leavingAdmins() {
+  final start = DateTime(2026);
+  matrix.MatrixEvent mark(String by, String? user, int second) =>
+      matrix.MatrixEvent(
+        type: GroupState.leavingAdminType,
+        content: {'user': ?user},
+        eventId: const matrix.EventId(r'$m'),
+        senderId: matrix.UserId(by),
+        stateKey: by,
+        originServerTs: start.add(Duration(seconds: second)),
+      );
+
+  test('an admin who is about to go does not count, unless that was tried '
+      'long ago', () {
+    Set<String> leaving(List<matrix.MatrixEvent> marks) =>
+        GroupState(marks, me: bea).leavingAdmins;
+    expect(leaving([mark(ada, ada, 0), mark(bea, bea, 1)]), {ada});
+    expect(leaving([mark(ada, ada, 2), mark(bea, bea, 1)]), {ada});
+    expect(leaving([mark(ada, ada, 0), mark(bea, bea, 90)]), isEmpty);
+    expect(leaving([mark(ada, null, 0), mark(bea, bea, 1)]), isEmpty);
+
+    final state = GroupState([mark(ada, ada, 0), mark(bea, bea, 1)], me: bea);
+    expect(
+      () => state.requireAdmin({ada}),
+      throwsA(isA<AdminsChangedMeanwhile>()),
+    );
+    state.requireAdmin({ada, cem});
   });
 }
 
@@ -227,5 +258,14 @@ void previews() {
       preview({'msgtype': 'm.file', 'body': 'a.pdf'}).kind,
       PreviewKind.file,
     );
+    expect(preview({'msgtype': 'm.video'}).kind, PreviewKind.video);
+    expect(preview({'msgtype': 'm.audio'}).kind, PreviewKind.audio);
+    expect(preview({'msgtype': 'm.bad.encrypted', 'body': 'AwgA'}), (
+      kind: PreviewKind.undecryptable,
+      text: "Waiting for this message's key",
+    ));
+    expect(preview({}, 'm.sticker').kind, PreviewKind.other);
+    expect(preview({}, 'm.call.invite').kind, PreviewKind.call);
+    expect(preview({}, 'm.room.topic').kind, PreviewKind.none);
   });
 }

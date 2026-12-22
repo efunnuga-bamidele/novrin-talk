@@ -9,7 +9,9 @@ import 'talk_room_error.dart';
 /// An admin has power level 100. From room version 12 on, whoever created the
 /// room has more than that, for good, and must not be in the list of levels.
 class GroupState {
-  GroupState(Iterable<matrix.StrippedStateEvent> events) {
+  /// [me] is who is about to change something, for [leavingAdmins].
+  GroupState(Iterable<matrix.StrippedStateEvent> events, {String? me}) {
+    final marks = <String, ({Object? user, DateTime at})>{};
     for (final event in events) {
       switch (event.type) {
         case matrix.EventTypes.RoomCreate:
@@ -26,29 +28,61 @@ class GroupState {
           if (user == null) break;
           if (event.content['membership'] == 'join') joined.add(user);
           if (event.content['membership'] == 'invite') invited.add(user);
+        case leavingAdminType:
+          if (event is! matrix.MatrixEvent) break;
+          marks[event.senderId] = (
+            user: event.content['user'],
+            at: event.originServerTs,
+          );
+      }
+    }
+    final mine = marks.remove(me);
+    if (mine == null) return;
+    for (final (:user, :at) in marks.values) {
+      // An older one is from an attempt that did not get to its end.
+      if (user is String && mine.at.difference(at) < _markLifetime) {
+        leavingAdmins.add(user);
       }
     }
   }
+
+  /// A state event, by sender, that says `user` is about to stop being an
+  /// admin, by leaving or otherwise.
+  ///
+  /// Matrix has no lock, so two admins could both see that the other remains,
+  /// and go. Each sets this mark first and reads the state after that. The
+  /// server puts the marks in an order, so at least one of them sees both.
+  static const leavingAdminType = 'com.bjtm.novrin.talk.leaving_admin';
+  static const _markLifetime = Duration(minutes: 1);
 
   static const adminLevel = 100;
 
   final creators = <String>{};
   final joined = <String>{};
   final invited = <String>{};
+
+  /// Who is about to stop being an admin, according to others than `me`.
+  final leavingAdmins = <String>{};
   Map<String, Object?> powerLevels = const {};
   String? powerLevelsId;
 
   bool isAdmin(String userId) =>
       creators.contains(userId) || _level(powerLevels, userId) >= adminLevel;
 
-  /// Whether nobody could manage the group any more without [userId].
-  bool isLastAdmin(String userId) =>
-      isAdmin(userId) &&
-      !joined.any((other) => other != userId && isAdmin(other));
+  /// The members who could manage the group without [userId].
+  Set<String> adminsBesides(String userId) =>
+      joined.where((other) => other != userId && isAdmin(other)).toSet();
+
+  /// Throws unless one of [admins] stays.
+  void requireAdmin(Set<String> admins) {
+    if (admins.isEmpty) throw const LastAdmin();
+    if (leavingAdmins.containsAll(admins)) throw const AdminsChangedMeanwhile();
+  }
 
   /// [levels] with [userId] made an admin or not, and nothing else changed.
   ///
-  /// Throws [CreatorStaysAdmin], or [LastAdmin] if no member would be one.
+  /// Throws [CreatorStaysAdmin], [LastAdmin] if no member would be one, or
+  /// [AdminsChangedMeanwhile] if those who would are about to go.
   Map<String, Object?> withAdmin(
     Map<String, Object?> levels,
     String userId, {
@@ -67,11 +101,11 @@ class GroupState {
         userId: admin ? adminLevel : 0,
       },
     };
-    if (!joined.any(
-      (user) => creators.contains(user) || _level(changed, user) >= adminLevel,
-    )) {
-      throw const LastAdmin();
-    }
+    requireAdmin({
+      for (final user in joined)
+        if (creators.contains(user) || _level(changed, user) >= adminLevel)
+          user,
+    });
     return changed;
   }
 

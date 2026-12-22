@@ -185,27 +185,36 @@ class TalkRooms {
   Future<void> setAdmin(String roomId, String userId, bool admin) =>
       _exclusive(() async {
         final room = _group(roomId);
-        final state = await _fetchState(room.id);
-        await editPowerLevels(
-          id: state.powerLevelsId,
-          levels: state.powerLevels,
-          edit: (levels) => state.withAdmin(levels, userId, admin: admin),
-          write: (levels) => _raw.setRoomStateWithKey(
-            room.id,
-            matrix.EventTypes.RoomPowerLevels,
-            '',
-            levels,
-          ),
-          changesSince: (id) => _powerLevelsSince(room.id, id),
-        );
+        if (!admin) await _markLeavingAdmin(room.id, userId);
+        try {
+          final state = await _fetchState(room.id);
+          await editPowerLevels(
+            id: state.powerLevelsId,
+            levels: state.powerLevels,
+            edit: (levels) => state.withAdmin(levels, userId, admin: admin),
+            write: (levels) => _raw.setRoomStateWithKey(
+              room.id,
+              matrix.EventTypes.RoomPowerLevels,
+              '',
+              levels,
+            ),
+            changesSince: (id) => _powerLevelsSince(room.id, id),
+          );
+        } finally {
+          if (!admin) await _unmarkLeavingAdmin(room.id);
+        }
       });
 
   /// Leaves a group or a chat with one person.
   ///
   /// The last admin can't leave the other members behind and gets [LastAdmin].
   /// If nobody else has joined, open invitations are taken back instead, as
-  /// they would lead to a group without anyone to manage it. Two admins who
-  /// leave in the very same moment can't be stopped: Matrix has no lock.
+  /// they would lead to a group without anyone to manage it. Of the last two
+  /// admins, leaving in the same moment, one or both get
+  /// [AdminsChangedMeanwhile] and can try again.
+  ///
+  /// Whoever created the group can leave like any other admin. The group goes
+  /// on with the admins it has, and they are an admin again if invited back.
   Future<void> leaveGroup(String roomId) =>
       _exclusive(() => _leave(_joinedRoom(roomId)));
 
@@ -363,9 +372,18 @@ class TalkRooms {
 
   Future<void> _leave(matrix.Room room) async {
     final me = _raw.userID!;
-    final state = await _fetchState(room.id);
-    if (state.isLastAdmin(me)) {
-      if (state.joined.any((user) => user != me)) throw const LastAdmin();
+    var state = await _fetchState(room.id);
+    if (state.isAdmin(me) && state.joined.any((user) => user != me)) {
+      state.requireAdmin(state.adminsBesides(me));
+      await _markLeavingAdmin(room.id, me);
+      try {
+        state = await _fetchState(room.id);
+        state.requireAdmin(state.adminsBesides(me));
+      } on TalkRoomError {
+        await _unmarkLeavingAdmin(room.id);
+        rethrow;
+      }
+    } else if (state.isAdmin(me)) {
       for (final user in state.invited) {
         await _removeFrom(room, matrix.UserId(user));
       }
@@ -399,7 +417,25 @@ class TalkRooms {
       room.encryptionAlgorithm == _algorithm;
 
   Future<GroupState> _fetchState(matrix.RoomId id) async =>
-      GroupState(await _raw.getRoomState(id));
+      GroupState(await _raw.getRoomState(id), me: _raw.userID);
+
+  /// See [GroupState.leavingAdminType].
+  Future<void> _markLeavingAdmin(matrix.RoomId room, String? user) =>
+      _raw.setRoomStateWithKey(
+        room,
+        GroupState.leavingAdminType,
+        _raw.userID!,
+        {'user': ?user},
+      );
+
+  Future<void> _unmarkLeavingAdmin(matrix.RoomId room) async {
+    try {
+      await _markLeavingAdmin(room, null);
+    } on Exception catch (e, s) {
+      // It is ignored after a minute.
+      matrix.Logs().w('Unable to take back a mark', e, s);
+    }
+  }
 
   Future<List<PowerLevelsChange>> _powerLevelsSince(
     matrix.RoomId room,
