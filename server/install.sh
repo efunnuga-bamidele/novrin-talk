@@ -22,6 +22,8 @@ FILTER=$ROOT/etc/fail2ban/filter.d/novrin-talk.conf
 BACKUP_DROPIN=$ROOT/etc/systemd/system/novrin-backup.service.d/50-novrin-talk.conf
 POLICY=$ROOT/etc/firewalld/policies/novrin-talk.xml
 ADMIN=$ROOT/usr/local/bin/talk-admin
+ADDRESS=$ROOT/usr/local/libexec/novrin-talk-address
+TIMER=$ROOT/etc/systemd/system/novrin-talk-address
 UID_TALK=991
 SERVICES=(novrin-talk-postgres novrin-talk-synapse novrin-talk-livekit novrin-talk-lkjwt)
 PORTS=(8443/tcp 7881/tcp 7882/udp)
@@ -154,11 +156,12 @@ if ((uninstall)); then
   say "Caddy: take the Talk site out"
   if ((dry)); then echo "    would remove: $SITE and reload Caddy"; elif [[ -f $SITE ]]; then activate_site ''; fi
   say "Services: ${SERVICES[*]}"
+  [[ ! -f $TIMER.timer ]] || run systemctl disable --now novrin-talk-address.timer || true
   for s in "${SERVICES[@]}"; do run systemctl stop "$s.service" || true; done
   # It would otherwise count as started for ever, and the next install would find no network.
   run systemctl stop novrin-talk-network.service || true
   for s in "${SERVICES[@]}"; do run rm -f "$UNITS/$s.container"; done
-  run rm -f "$UNITS/novrin-talk.network" "$BACKUP_DROPIN" "$ADMIN"
+  run rm -f "$UNITS/novrin-talk.network" "$BACKUP_DROPIN" "$ADMIN" "$ADDRESS" "$TIMER.service" "$TIMER.timer"
   run systemctl daemon-reload
   run podman network rm -f novrin-talk || true
   if [[ -f $JAIL ]]; then
@@ -208,9 +211,9 @@ echo "    Server name: $name   Caddyfile: $caddyfile   Talk site: $SITE"
 
 say "Files and secrets (existing secrets are kept; new ones are mode 0600)"
 if ((dry)); then
-  echo "    would write: $CONF, $STATE/secrets, ${SERVICES[*]/#/$UNITS/}, $UNITS/novrin-talk.network, $ADMIN"
+  echo "    would write: $CONF, $STATE/secrets, ${SERVICES[*]/#/$UNITS/}, $UNITS/novrin-talk.network, $ADMIN, $ADDRESS, $TIMER.timer"
 else
-  install -d -m 0755 "$CONF" "$UNITS" "$(dirname "$ADMIN")"
+  install -d -m 0755 "$CONF" "$UNITS" "$(dirname "$ADMIN")" "$(dirname "$ADDRESS")" "$(dirname "$TIMER")"
   echo "$name" >"$CONF/server-name"
   install -d -m 0700 "$STATE" "$STATE/secrets" "$STATE/postgres"
   install -d -m 0700 -o "$UID_TALK" -g "$UID_TALK" "$STATE/synapse"
@@ -224,10 +227,12 @@ else
     chown caddy:caddy "$CONF/refuse.key"
   fi
   install -m 0755 "$HERE/bin/talk-admin" "$ADMIN"
+  install -m 0755 "$HERE/bin/novrin-talk-address" "$ADDRESS"
+  install -m 0644 "$HERE"/systemd/novrin-talk-address.* "$(dirname "$TIMER")/"
   install -m 0644 "$work"/new/quadlets/* "$UNITS/"
   install -d -m 0755 -o caddy -g caddy "$(dirname "$LOG")"
   [[ -f $LOG ]] || install -m 0640 -o caddy -g caddy /dev/null "$LOG"
-  ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$(dirname "$LOG")" "$ADMIN"
+  ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$(dirname "$LOG")" "$ADMIN" "$ADDRESS" "$TIMER".*
 fi
 
 # Before the containers start. The file is for firewalld's next start; the running firewall gets the same rules now.
@@ -250,6 +255,7 @@ fi
 say "Containers (the first start downloads about 600 MB)"
 run systemctl daemon-reload
 for s in "${SERVICES[@]}"; do run systemctl restart "$s.service"; done
+run systemctl enable --now novrin-talk-address.timer
 run "$ADMIN" setup
 
 say "Caddy: validate the Talk site, then load it; undone at once if Caddy refuses it"

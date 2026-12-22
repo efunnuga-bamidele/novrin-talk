@@ -38,8 +38,9 @@ offer the home-only sites to anyone. Port 8443 has only the Talk site and hangs 
 Port 80 is not needed. There is no TURN server: phones connect out to LiveKit's two ports, which works
 from mobile networks. A network that allows only port 443 can chat but not call.
 
-LiveKit asks for the public address when it starts. If your provider changes the address, calls from
-outside fail until `sudo systemctl restart novrin-talk-livekit`.
+LiveKit asks for the public address only when it starts. `novrin-talk-address.timer` asks the same STUN
+servers every 5 minutes and restarts LiveKit, and nothing else, when the address is a new one. While
+somebody is in a call it waits, for half an hour at most.
 
 **At home**, devices use the same public name. Either the router supports NAT loopback (hairpin), or your
 home DNS (AdGuard Home, say) answers the name with this machine's LAN address. Both work: Caddy also serves

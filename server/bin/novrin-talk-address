@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""LiveKit asks for the home's public address only when it starts, and tells it to every caller. This notices
+a new address and restarts LiveKit, and only LiveKit. If a call is on, it waits, but at most WAIT seconds:
+people outside cannot hear anything through the old address anyway.
+
+  novrin-talk-address --starting   LiveKit is about to start: remember the address it will learn
+  novrin-talk-address              run by novrin-talk-address.timer
+
+It asks the STUN servers that LiveKit itself asks, nobody else. TALK_STUN names others, for the tests.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+STUN = os.environ.get("TALK_STUN", "global.stun.twilio.com:3478 stun.l.google.com:19302 stun1.l.google.com:19302").split()
+STATE = Path("/run/novrin-talk-address.json")
+KEYS = Path("/var/lib/novrin-talk/secrets/livekit.keys")
+ROOMS = "http://127.0.0.1:13042/twirp/livekit.RoomService/ListRooms"
+UNIT = "novrin-talk-livekit.service"
+WAIT = 1800
+
+
+def parse_stun(answer, ask):
+    """The address in the answer to the STUN request ASK, or None."""
+    if len(answer) < 20 or answer[:2] != b"\x01\x01" or answer[4:20] != ask[4:20]:
+        return None
+    at = 20
+    while at + 4 <= len(answer):
+        kind, size = struct.unpack_from("!HH", answer, at)
+        value = answer[at + 4:at + 4 + size]
+        if kind == 0x0020 and len(value) == 8 and value[1] == 1:  # XOR-MAPPED-ADDRESS, IPv4
+            return socket.inet_ntoa(bytes(a ^ b for a, b in zip(value[4:], ask[4:8])))
+        at += 4 + size + -size % 4
+    return None
+
+
+def public_address():
+    """What the first STUN server that answers sees, or None without a connection."""
+    for server in STUN:
+        host, _, port = server.rpartition(":")
+        ask = struct.pack("!HHI", 1, 0, 0x2112A442) + secrets.token_bytes(12)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2)
+                s.connect((host, int(port)))
+                s.send(ask)
+                address = parse_stun(s.recv(2048), ask)
+        except OSError:
+            continue
+        if address:
+            return address
+    return None
+
+
+def people_in_calls():
+    key, _, secret = KEYS.read_text().strip().partition(": ")
+    b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=")
+    claims = {"iss": key, "exp": int(time.time()) + 60, "video": {"roomList": True}}
+    text = b64(b'{"alg":"HS256","typ":"JWT"}') + b"." + b64(json.dumps(claims).encode())
+    token = text + b"." + b64(hmac.new(secret.encode(), text, hashlib.sha256).digest())
+    request = urllib.request.Request(ROOMS, b"{}", {"Content-Type": "application/json", "Authorization": f"Bearer {token.decode()}"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return sum(room.get("num_participants", 0) for room in json.load(response).get("rooms", []))
+
+
+def decide(state, address, people, now):
+    """(restart LiveKit?, the new state). people() is only asked when the address has changed."""
+    if address is None or address == state.get("address"):  # no connection now, or nothing new
+        return False, {"address": state.get("address")}
+    since = state.get("since", now)
+    if people() and now - since < WAIT:
+        return False, {"address": state.get("address"), "since": since}
+    return True, {"address": address}
+
+
+def main():
+    if sys.argv[1:] == ["--starting"]:
+        STATE.write_text(json.dumps({"address": public_address()}))
+        return
+    if subprocess.run(["systemctl", "is-active", "-q", UNIT]).returncode:
+        return  # its next start asks for the address
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    restart, state = decide(state, public_address(), people_in_calls, time.time())
+    if restart:
+        print("the public address has changed: restarting LiveKit")
+        subprocess.run(["systemctl", "try-restart", UNIT], check=True)  # which remembers the new address
+    else:
+        if "since" in state:
+            print("the public address has changed, but a call is on: waiting")
+        STATE.write_text(json.dumps(state))
+
+
+if __name__ == "__main__":
+    main()

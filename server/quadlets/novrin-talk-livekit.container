@@ -18,6 +18,8 @@ NoNewPrivileges=true
 ReadOnly=true
 
 [Service]
+# Remembers the public address LiveKit is about to learn; novrin-talk-address.timer compares it later.
+ExecStartPre=-/usr/local/libexec/novrin-talk-address --starting
 Restart=on-failure
 TimeoutStartSec=900
 

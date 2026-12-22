@@ -124,6 +124,7 @@ def main():
             print(install(), flush=True)
             probe()
             controls()
+            new_address()
             print(host("/root/server/install.sh --uninstall 2>&1").strip(), flush=True)
             check(host(FIREWALL) == before, "after the uninstall the running firewall is as it was before the install")
             neighbour_unharmed()
