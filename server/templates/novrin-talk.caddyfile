@@ -114,9 +114,15 @@ https://:@PUBLIC_PORT@ {
 }
 
 # The same site on this machine's own HTTPS port, which the router must NOT forward: for devices at
-# home whose DNS gives the LAN address.
+# home whose DNS gives the LAN address. Like Novrin's own sites it hangs up on everybody else, so fail2ban
+# never has to ban on this port, which the home's other apps use too. Novrin Server sets the variable to
+# the home's IPv6 networks.
 https://@SERVER_NAME@:@HOME_PORT@ {
 	import novrin_talk_tls
+	@novrin_talk_outside not remote_ip private_ranges 100.64.0.0/10 fd7a:115c:a1e0::/48 fc00::/7 fe80::/10 {$NOVRIN_LAN6_PREFIXES:::1/128}
+	handle @novrin_talk_outside {
+		abort
+	}
 	import novrin_talk_public
 }
 

@@ -173,6 +173,15 @@ class Render(unittest.TestCase):
         self.assertNotIn("federation", public)
         self.assertNotIn("twirp", public)
 
+    def test_port_443_is_for_the_home_only(self):
+        site = self.caddy[self.caddy.index(f"https://{NAME}:443 {{"):]
+        site = site[:site.index("\n}\n")]
+        self.assertRegex(site, r"@novrin_talk_outside not remote_ip private_ranges [^\n]*\n\thandle @novrin_talk_outside \{\n\t\tabort\n")
+        self.assertLess(site.index("abort"), site.index("import novrin_talk_public"))
+        jail = (SERVER / "fail2ban/novrin-talk.local").read_text()
+        self.assertIn("\nport = 8443,8009,7881\n", jail)
+        self.assertNotRegex(jail, r"(?m)^[^#]*\b443\b")
+
     def test_only_loopback_is_published(self):
         for name, text in self.files.items():
             for port in re.findall(r"^PublishPort=(.*)$", text, re.M):

@@ -44,7 +44,8 @@ somebody is in a call it waits, for half an hour at most.
 
 **At home**, devices use the same public name. Either the router supports NAT loopback (hairpin), or your
 home DNS (AdGuard Home, say) answers the name with this machine's LAN address. Both work: Caddy also serves
-the Talk site on its normal port 443, inside the home only.
+the Talk site on its normal port 443, inside the home only: there it hangs up on every address that is not
+private, Tailscale's or in `NOVRIN_LAN6_PREFIXES`.
 
 ## Manage
 

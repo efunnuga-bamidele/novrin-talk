@@ -29,7 +29,21 @@ s = s.replace('@SUBNET@.1",', '@SUBNET@.1\\nEnvironment=LIVEKIT_INSECURE_SKIP_VE
 open(p, "w").write(s)
 PY
 ip link add lan0 type dummy; ip addr add 192.0.2.10/24 dev lan0; ip link set lan0 up
-printf '{\n\tlocal_certs\n\tskip_install_trust\n}\nimport Caddyfile.d/*.caddyfile\nhome.local {\n\trespond "HOME ONLY"\n}\n' >/etc/caddy/Caddyfile
+# Like Novrin's own: a home site that hangs up on outside addresses.
+cat >/etc/caddy/Caddyfile <<'CADDY'
+{
+	local_certs
+	skip_install_trust
+}
+import Caddyfile.d/*.caddyfile
+home.local {
+	@outside not remote_ip private_ranges
+	handle @outside {
+		abort
+	}
+	respond "HOME ONLY"
+}
+CADDY
 # Zones like Novrin's: unknown networks are dropped by default, the home network is quite open.
 echo '<zone target="DROP"><short>p</short></zone>' >/etc/firewalld/zones/novrin-public.xml
 device=$(ip -4 route show default | sed 's/.* dev \([^ ]*\).*/\1/')
@@ -37,6 +51,7 @@ echo '<zone><short>h</short><interface name="'"$device"'"/><port protocol="tcp" 
 sed -i 's/^DefaultZone=.*/DefaultZone=novrin-public/' /etc/firewalld/firewalld.conf
 systemctl restart firewalld
 install -d -m 0750 -o caddy -g caddy /var/log/caddy  # as on Novrin
+printf '[DEFAULT]\nbanaction = firewallcmd-rich-rules\n' >/etc/fail2ban/jail.d/00-firewalld.local  # what Novrin's own action does too
 systemctl start caddy fail2ban
 # Stands in for the STUN servers: says that the home's public address is the one in /run/public.
 cat >/root/stun.py <<'PY'
@@ -130,6 +145,7 @@ def main():
             probe()
             memory_limits()
             sign_in_log()
+            outside()
             restores()
             nightly()
             own_users()
@@ -281,6 +297,28 @@ def sign_in_log():
     host(f"mv {log} /var/log/caddy/ && rmdir /var/log/caddy/novrin-talk && chmod 755 /var/log/caddy")
     install()
     check(mode() == "750 caddy" and "/login" in host(f"cat {log}"), "after an older version, the mode is put back and the log moved", mode())
+
+
+def outside():
+    """What an address outside the home gets. Here a request to LAN also comes from there, which is no home address."""
+    def get(address, port, name, path="/_matrix/client/versions"):
+        return host(f"curl -sk --max-time 5 -w '%{{http_code}}' --resolve {name or 'x.y'}:{port}:{address} https://{name or address}:{port}{path}", must=False).strip()
+    check(get("127.0.0.1", 443, NAME).endswith("200"), "at home, Talk answers on 443", get("127.0.0.1", 443, NAME))
+    check(get(LAN, 443, NAME) == "000", "on 443 it hangs up on everybody outside", get(LAN, 443, NAME))
+    check(get(LAN, 8443, NAME).endswith("200"), "and answers them on 8443", get(LAN, 8443, NAME))
+    check(get("127.0.0.1", 443, "home.local", "/") == "HOME ONLY200", "the home site still works", get("127.0.0.1", 443, "home.local", "/"))
+
+    rules = lambda: set(host("firewall-cmd --list-all-zones; firewall-cmd --list-all-policies").splitlines())
+    before = rules()
+    host("fail2ban-client set novrin-talk banip 203.0.113.50")
+    for _ in range(20):
+        banned = {tuple(re.findall(r'port="(\d+)" protocol="(\w+)"', r)[0]) for r in rules() - before if "203.0.113.50" in r}
+        if len(banned) == 4:
+            break
+        time.sleep(1)
+    check(banned == {("8443", "tcp"), ("8009", "tcp"), ("7881", "tcp"), ("7882", "udp")}, "a ban covers Talk's own ports and nothing else", banned)
+    host("fail2ban-client set novrin-talk unbanip 203.0.113.50; sleep 3")
+    check(rules() == before, "and goes away again", rules() ^ before)
 
 
 def new_address():
