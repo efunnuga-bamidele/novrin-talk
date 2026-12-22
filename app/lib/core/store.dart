@@ -11,8 +11,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'redacted_database.dart';
 import 'store_lock.dart';
 
-/// Why the store could not be opened, with a [message] for the user. The store
-/// and its key are always left as they were.
+/// Why the store could not be opened or deleted, with a [message] for the user.
+/// The store and its key are left as they were, except after [StoreNotDeleted].
 sealed class TalkStoreError implements Exception {
   const TalkStoreError(this.message);
 
@@ -84,6 +84,16 @@ class StorageUnavailable extends TalkStoreError {
       );
 }
 
+/// Deleting the store stopped halfway. The messages are gone; what is left does
+/// not keep a new store from being opened, and deleting again finishes it.
+class StoreNotDeleted extends TalkStoreError {
+  const StoreNotDeleted()
+    : super(
+        'Your messages were deleted from this device, but some files or their '
+        'key are still here. Try again.',
+      );
+}
+
 const _keyLength = 32;
 
 /// Where the 32-byte key of the encrypted store comes from.
@@ -91,6 +101,9 @@ abstract class StoreKeyProvider {
   /// Throws [StoreKeyMissing] when there is no key and [createIfMissing] is
   /// false.
   Future<Uint8List> key({bool createIfMissing = true});
+
+  /// Deletes the key, if there is one. What it encrypted can't be read again.
+  Future<void> delete();
 }
 
 /// Keeps the key in the OS keystore, and nowhere else.
@@ -136,6 +149,18 @@ class SecureStorageKeyProvider implements StoreKeyProvider {
     }
   }
 
+  @override
+  Future<void> delete() async {
+    try {
+      await _storage.delete(key: _name);
+      // As in [key]: success may be reported for nothing.
+      if (await _storage.read(key: _name) == null) return;
+    } on Exception {
+      // Reported below.
+    }
+    throw const KeystoreUnavailable();
+  }
+
   static Uint8List _decode(String stored) {
     try {
       return base64Decode(stored);
@@ -153,6 +178,10 @@ class FixedKeyProvider implements StoreKeyProvider {
 
   @override
   Future<Uint8List> key({bool createIfMissing = true}) async => _key;
+
+  /// Does nothing: the key is the caller's.
+  @override
+  Future<void> delete() async {}
 }
 
 /// Throws [StoreNotEncrypted] unless [rows], the answer to `PRAGMA
@@ -166,7 +195,7 @@ void requireSqlCipher(List<Map<String, Object?>> rows) {
 /// The stores that are open or being opened, by path.
 final _stores = <String, Future<Database>>{};
 
-/// Completes when a store that is being closed can be opened again.
+/// Completes when a store that is being closed or deleted can be opened again.
 final _closing = <String, Future<void>>{};
 
 /// Opens the encrypted database `<clientName>.db`, creating it on first use,
@@ -199,6 +228,100 @@ Future<Database> openTalkStore(
   } catch (_) {
     if (identical(_stores[path], store)) _stores.remove(path);
     rethrow;
+  }
+}
+
+/// Deletes the store that [openTalkStore] opens with the same arguments, and
+/// its key. All the messages in it are lost for good, so this is for a person
+/// who was asked and has agreed. Nothing in core calls it.
+///
+/// Throws [StoreInUse] if anyone has the store open or is opening it,
+/// [KeystoreUnavailable] if the key could not be deleted later, or a
+/// [FileSystemException]. Nothing is deleted then. Throws [StoreNotDeleted]
+/// when it stopped after that.
+///
+/// [keys] has one key for all names, so another store would lose its key too.
+Future<void> deleteTalkStore(
+  String clientName,
+  StoreKeyProvider keys, {
+  Directory? directory,
+}) async {
+  directory ??= await getApplicationSupportDirectory();
+  final path = '${directory.path}/$clientName.db';
+  while (_closing.containsKey(path)) {
+    await _closing[path];
+  }
+  if (_stores.containsKey(path)) throw const StoreInUse();
+
+  final deleted = Completer<void>();
+  _closing[path] = deleted.future;
+  try {
+    await directory.create(recursive: true);
+    final lock = StoreLock.tryAcquire('$path.lock');
+    if (lock == null) throw const StoreInUse();
+    try {
+      await _delete(path, directory, keys);
+    } finally {
+      lock.release();
+    }
+  } finally {
+    _closing.remove(path);
+    deleted.complete();
+  }
+}
+
+/// The order matters, since this can be interrupted anywhere:
+///
+/// 1. The database, in one step. Before it nothing has changed. After it there
+///    is no store, and the next one opens empty, with the key that is still
+///    there.
+/// 2. The files beside it. SQLite discards them when it finds no database. If
+///    they went first, the database would lose the changes and the undo log in
+///    them, and be damaged under a key that still fits.
+/// 3. The key. If it went first, the old database would be left without one,
+///    and could never be read again although nobody had finished deleting it.
+///
+/// A new key is only ever made when there is no database, so the deletions have
+/// to be on the disk before the key goes: a power cut could otherwise bring the
+/// old database back beside a new key, which looks like a damaged store.
+///
+/// A key that was damaged before is the exception to 1: until it is deleted
+/// too, opening goes on failing with [StoreKeyWrong].
+Future<void> _delete(
+  String path,
+  Directory directory,
+  StoreKeyProvider keys,
+) async {
+  try {
+    await keys.key(createIfMissing: false);
+  } on StoreKeyMissing {
+    // The keystore answered, which is all that matters here.
+  } on StoreKeyWrong {
+    // Likewise.
+  }
+
+  await _deleteFile(path);
+  try {
+    for (final suffix in const ['-wal', '-shm', '-journal']) {
+      await _deleteFile('$path$suffix');
+    }
+    syncDirectory(directory.path);
+    await keys.delete();
+  } on Exception {
+    throw const StoreNotDeleted();
+  }
+}
+
+/// Deletes the file at [path], if there is one. Of a symbolic link only the
+/// link goes, not what it points to. A directory is an error.
+Future<void> _deleteFile(String path) async {
+  switch (await FileSystemEntity.type(path, followLinks: false)) {
+    case FileSystemEntityType.notFound:
+      return;
+    case FileSystemEntityType.link:
+      await Link(path).delete();
+    default:
+      await File(path).delete();
   }
 }
 

@@ -50,6 +50,10 @@ class TalkClient {
   /// that was closed stays until the next [open].
   static final _clients = <String, Future<TalkClient>>{};
 
+  /// The paths of [_clients] that are not open yet. They may not have the lock
+  /// of the store so far.
+  static final _opening = <String>{};
+
   final _SdkClient _raw;
   final PendingRegistrations _pending;
   final SecureHttpClient _http;
@@ -98,17 +102,54 @@ class TalkClient {
 
       final client = _open(name, keys, directory, initEncryption, transport);
       _clients[path] = client;
+      _opening.add(path);
       try {
         return await client;
       } catch (_) {
         if (identical(_clients[path], client)) _clients.remove(path);
         rethrow;
+      } finally {
+        _opening.remove(path);
       }
     } on FileSystemException {
       throw const StorageUnavailable();
     } on MissingPlatformDirectoryException {
       throw const StorageUnavailable();
     } on DatabaseException {
+      throw const StorageUnavailable();
+    }
+  }
+
+  /// Deletes the store that [open] opens with the same arguments, and its key:
+  /// the account's session, messages and message keys on this device. They are
+  /// lost for good, so ask the person first. This is the way out when the store
+  /// can't be opened any more; nothing in core calls it. If it opens, use
+  /// [logout], which also tells the server.
+  ///
+  /// Afterwards [open] gives a new, signed-out client.
+  ///
+  /// Throws [StoreInUse] while there is a client for the store, here or in
+  /// another process, [KeystoreUnavailable] or [StorageUnavailable]. Nothing
+  /// was deleted then. Throws [StoreNotDeleted] if it stopped halfway: [open]
+  /// may work already, and calling this again finishes it.
+  static Future<void> deleteStore({
+    String name = 'novrin_talk',
+    StoreKeyProvider? keys,
+    Directory? directory,
+  }) async {
+    try {
+      directory ??= await getApplicationSupportDirectory();
+      if (_opening.contains('${directory.path}/$name.db')) {
+        throw const StoreInUse();
+      }
+      await deleteTalkStore(
+        name,
+        keys ?? SecureStorageKeyProvider(),
+        directory: directory,
+      );
+    } on FileSystemException {
+      throw const StorageUnavailable();
+    } on MissingPlatformDirectoryException {
       throw const StorageUnavailable();
     }
   }

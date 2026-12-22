@@ -15,6 +15,21 @@ external int fileno(Pointer<Void> file);
 @Native<Int Function(Int, Int)>(isLeaf: true)
 external int flock(int descriptor, int operation);
 
+@Native<Int Function(Int)>(isLeaf: true)
+external int fsync(int descriptor);
+
+/// Makes the deletions in the directory at [path] last through a power cut,
+/// where the file system can do that.
+void syncDirectory(String path) {
+  final directory = fopen(_cString(path).address, _cString('re').address);
+  if (directory == nullptr) return;
+  fsync(fileno(directory));
+  fclose(directory);
+}
+
+Uint8List _cString(String text) =>
+    Uint8List.fromList([...utf8.encode(text), 0]);
+
 /// An exclusive lock that one holder on this machine can have at a time. The
 /// OS releases it when the holder's process ends, however it ends.
 ///
@@ -57,7 +72,4 @@ class StoreLock implements Finalizable {
     _closer.detach(this);
     fclose(_file);
   }
-
-  static Uint8List _cString(String text) =>
-      Uint8List.fromList([...utf8.encode(text), 0]);
 }

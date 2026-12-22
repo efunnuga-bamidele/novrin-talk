@@ -1,4 +1,4 @@
-// Opening the client, with a fake encryption library.
+// Opening the client and deleting its store, with a fake encryption library.
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -17,6 +17,9 @@ class FailingKeyProvider implements StoreKeyProvider {
 
   @override
   Future<Uint8List> key({bool createIfMissing = true}) async => throw error;
+
+  @override
+  Future<void> delete() async => throw error;
 }
 
 void main() {
@@ -119,6 +122,60 @@ void main() {
       expect(await open(), same(next));
       await next.logout();
       await expectWorking(next);
+    });
+  });
+
+  group('deleting the store:', () {
+    final wrongKeys = FixedKeyProvider(Uint8List(32)..[0] = 1);
+
+    Future<void> deleteStore({StoreKeyProvider? using, Directory? at}) =>
+        TalkClient.deleteStore(
+          name: 'talk',
+          keys: using ?? keys,
+          directory: at ?? dir,
+        );
+
+    test('one that cannot be opened makes way for a new one', () async {
+      await (await open(using: wrongKeys)).dispose();
+      await expectLater(open(), throwsA(isA<StoreKeyWrong>()));
+
+      await deleteStore();
+
+      final client = await open();
+      await expectWorking(client);
+      expect(client.sessionState, SessionState.signedOut);
+      expect(client.userId, isNull);
+    });
+
+    test('refused while a client is being opened or in use', () async {
+      final refused = throwsA(isA<StoreInUse>());
+      final opening = open();
+      await expectLater(deleteStore(), refused);
+      final client = await opening;
+      await expectLater(deleteStore(), refused);
+      await expectWorking(client);
+      await expectLater(deleteStore(), refused);
+
+      await client.dispose();
+      await deleteStore();
+      expect(File('${dir.path}/talk.db').existsSync(), isFalse);
+      await expectWorking(await open());
+    });
+
+    test('errors are typed', () async {
+      await (await open()).dispose();
+      await expectLater(
+        deleteStore(using: FailingKeyProvider(const KeystoreUnavailable())),
+        throwsA(isA<KeystoreUnavailable>()),
+      );
+      expect(File('${dir.path}/talk.db').existsSync(), isTrue);
+
+      final file = File('${dir.path}/file')..createSync();
+      await expectLater(
+        deleteStore(at: Directory('${file.path}/below')),
+        throwsA(isA<StorageUnavailable>()),
+      );
+      expectUnlocked();
     });
   });
 
