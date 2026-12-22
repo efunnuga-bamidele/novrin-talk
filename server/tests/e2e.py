@@ -350,6 +350,53 @@ while True:
 """
 
 
+# Runs talk-admin, and ends it at once before the first step that fits: as when the power goes there.
+CUT = r"""
+import os, re, runpy, sys
+step = sys.argv.pop(1)
+def watch(event, args):
+    if event in ("os.link", "os.rename", "subprocess.Popen") and re.search(step, " ".join([event, *map(str, args)])):
+        os._exit(99)
+sys.addaudithook(watch)
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+CUTS = {  # the step before which it ends: does the restore that was cut off count?
+    r"os\.link .*/old/": False,  # the old database has given up its name, the keys are still the old ones
+    r"os\.rename \S*/\.restore-[^/ ]*/media_store ": False,  # the old media are away, the new ones not there yet
+    r"ALTER DATABASE synapse_restore ": False,  # all is in place but the restored database's name
+    r"DROP DATABASE IF EXISTS synapse_before": True}  # Synapse runs on the restored data
+
+
+def cut_off(stack, archive, accounts):
+    """The power goes in the middle of a restore, with a real PostgreSQL; then the same command again."""
+    names = lambda: run("podman", "exec", f"{P}-postgres", "psql", "-U", "synapse", "-d", "postgres", "-qAtc",
+                        "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY 1").stdout.split()
+    for step, counts in CUTS.items():
+        done = run("podman", "unshare", sys.executable, "-c", CUT, step, SERVER / "bin/talk-admin", "restore", "--overwrite", archive,
+                   env=stack.env, check=False, input="")
+        check(done.returncode == 99 and "synapse_before" in names(), f"a restore cut off before {step}", (done.returncode, done.stderr, names()))
+        run("podman", "kill", f"{P}-postgres")
+        run("podman", "start", f"{P}-postgres")
+        stack.wait(lambda: run("podman", "exec", f"{P}-postgres", "pg_isready", "-h", "127.0.0.1", "-U", "synapse",
+                               check=False).returncode == 0, "postgres after the cut")
+        done = stack.admin("restore", "--overwrite", archive)
+        check(("it counts" if counts else "It is undone") in done.stdout, "the same command puts that in order first", done.stdout)
+        stack.fresh_limits()
+        check(accounts() == [200, 403], "and restores")
+        safety = re.search(r"Safety copy.*: (\S+)", done.stdout).group(1)
+        kept = [n for n in names() if n != "synapse"]
+        check(len(kept) == counts and all(n.startswith("synapse_cut_off_") for n in kept), "no database is left that it did not name", kept)
+        for name in kept:
+            check(name in done.stdout, "it says where the old data is", done.stdout)
+            check(run("podman", "exec", f"{P}-postgres", "psql", "-U", "synapse", "-d", name, "-qAtc",
+                      f"SELECT count(*) FROM users WHERE name = '@carl:{NAME}'").stdout.strip() == "1", "and the old data is in it")
+        stack.admin("restore", "--overwrite", safety)
+        stack.fresh_limits()
+        check(accounts() == ([200, 403] if counts else [200, 200]), "what it had after putting that in order was the " +
+              ("restored" if counts else "old") + " data")
+
+
 def restore_over(stack, base, archive, password):
     """restore --overwrite: safe from Synapse, can be undone, and undoes itself when it fails."""
     accounts = lambda: [login(user, password)[0] for user in ("ann", "carl")]
@@ -385,6 +432,7 @@ def restore_over(stack, base, archive, password):
         check(done.returncode and why in done.stderr and "runs as before" in done.stderr, f"{file.name} is refused", done.stderr)
         stack.fresh_limits()
         check(accounts() == [200, 200], "and the server still has its own accounts")
+    cut_off(stack, archive, accounts)
     left = run("podman", "unshare", "ls", "-A", stack.state).stdout.split()
     check(not [n for n in left if n.startswith(".restore")], "nothing is left behind", left)
 
