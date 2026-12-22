@@ -41,12 +41,12 @@ DEFAULTS = {
     "JWT_UPSTREAM": "127.0.0.1:@JWT_PORT@",
     "LIVEKIT_UPSTREAM": "127.0.0.1:@LIVEKIT_PORT@",
     # The most memory each service may use; then systemd ends it and starts it again, and the machine's other
-    # apps go on. Several times what tests/e2e.py measures. Above HIGH it is slowed down and gives memory back
+    # apps go on. At least twice the most that tests/e2e.py measures. Above HIGH it is slowed down and gives memory back
     # first; LiveKit has no HIGH, because slowing it down would spoil a call.
     "POSTGRES_HIGH": "384M",
     "POSTGRES_MAX": "512M",
-    "SYNAPSE_HIGH": "2G",
-    "SYNAPSE_MAX": "2560M",
+    "SYNAPSE_HIGH": "3G",  # ten of the largest pictures at once took 1.5G
+    "SYNAPSE_MAX": "4G",
     "LIVEKIT_MAX": "768M",
     "LKJWT_MAX": "128M",
     "SWAP_MAX": "256M",  # for each: without it a full service would fill the machine's swap

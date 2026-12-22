@@ -134,7 +134,7 @@ class Render(unittest.TestCase):
                     self.assertLess(size(limits.get("MemoryHigh", "0M")), size(limits["MemoryMax"]))
                     self.assertFalse("livekit" in name and "MemoryHigh" in limits)
                     total += size(limits["MemoryMax"])
-        self.assertTrue(0 < total <= 4096, total)
+        self.assertTrue(0 < total <= 6144, total)
 
     def test_bad_names_are_refused(self):
         for bad in ("", "localhost", "192.0.2.7", "Talk.example.org", "talk.example.org:8443", "a.b {", "a.b\nc.d", "-a.org"):

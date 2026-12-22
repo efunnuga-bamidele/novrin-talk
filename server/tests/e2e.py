@@ -125,7 +125,7 @@ class Stack:
                 size[key] = mib(value)
         # systemd's limits, as Podman's: there the swap includes the memory.
         args += ["--memory", f"{size['MemoryMax']}m", "--memory-swap", f"{size['MemoryMax'] + size['MemorySwapMax']}m"]
-        self.limits[part] = size.get("MemoryHigh", size["MemoryMax"])
+        self.limits[part] = (size.get("MemoryHigh", size["MemoryMax"]), size["MemoryMax"])
         return [*args, image, *command]
 
     def up(self):
@@ -191,12 +191,12 @@ def mib(size):
 
 def memory(stack, when):
     """What each service holds now, apart from file cache, against its limit; and that none was ever killed."""
-    for part, limit in stack.limits.items():
+    for part, (high, limit) in stack.limits.items():
         group = Path("/sys/fs/cgroup" + run("podman", "inspect", "--format", "{{.State.CgroupPath}}", f"{P}-{part}").stdout.strip())
         stat = lambda name: dict(l.split() for l in (group / name).read_text().splitlines())
         held = (int(stat("memory.stat")["anon"]) + int(stat("memory.stat")["shmem"])) >> 20
         peak = int((group / "memory.peak").read_text()) >> 20
-        check(stat("memory.events")["oom_kill"] == "0" and held * 2 < limit,
+        check(stat("memory.events")["oom_kill"] == "0" and held * 2 < limit and held < high,
               f"memory {when}: {part} holds {held} MiB of {limit}, at most {peak} with file cache", stat("memory.events"))
 
 
