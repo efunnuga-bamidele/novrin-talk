@@ -36,6 +36,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 # The tests point these at a scratch server.
@@ -367,29 +368,97 @@ def add_media(tar, pinned):
     return left_out
 
 
-def write_archive(target):
-    lock, pinned = open_folder(STATE), STATE / ".backup"
+def databases():
+    return sql("postgres", "SELECT datname FROM pg_database").split()
+
+
+def size_of(folder):
+    total = 0
+    for path, _, names in os.walk(folder):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(path, name)).st_size
+            except FileNotFoundError:
+                pass  # deleted meanwhile
+    return total
+
+
+def archive_size():
+    """What a backup needs at most: the media, and the dump, which is there twice for a moment."""
+    return size_of(STATE / "synapse") + 2 * int(sql("postgres", "SELECT pg_database_size('synapse')"))
+
+
+def room(what, *needs):
+    """NEEDS are (folder, bytes). 1 GiB more stays free on each disk, for the running server and its neighbours."""
+    disks = {}
+    for folder, size in needs:
+        device = folder.stat().st_dev
+        disks[device] = (folder, size + disks.get(device, (folder, 1 << 30))[1])
+    for folder, need in disks.values():
+        free = shutil.disk_usage(folder).free
+        if free < need:
+            die(f"not enough room for {what}: it needs up to {need >> 20} MiB in {folder}, and {free >> 20} MiB are free")
+
+
+@contextmanager
+def locked():
+    lock = open_folder(STATE)
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            die("another backup is running")
-        try:
-            if pinned.exists():  # from one that was cut off
-                shutil.rmtree(pinned)
-            pinned.mkdir(mode=0o700)
-            pack(target, pinned)
-        finally:
-            shutil.rmtree(pinned, ignore_errors=True)
+            die("another backup or restore is running")
+        yield
     finally:
         os.close(lock)
 
 
-def pack(target, pinned):
-    partial = target.with_name(f".{target.name}.partial")
-    dump = target.with_name(f".{target.name}.db")
-    for leftover in (partial, dump):
+def works():
+    """The folders of restores that were cut off. Restores hold the lock, so with it none of these is in use."""
+    return [p for p in STATE.iterdir() if re.fullmatch(r"\.restore-[a-z0-9_]{8}", p.name) and p.is_dir() and not p.is_symlink()]
+
+
+def sweep():
+    """Delete what cut-off runs left behind: it holds keys and messages. Only names this tool makes."""
+    for work in works():
+        shutil.rmtree(work)
+    for folder in (STATE / "before-update", STATE / "before-restore"):
+        for path in folder.iterdir() if folder.is_dir() else ():
+            if re.fullmatch(r"\.(update|talk)-\d{8}-\d{6}\.tar\.(partial|db)", path.name):
+                path.unlink()
+
+
+def ready_for_backup():
+    if "synapse_before" in databases():
+        die("a restore was cut off, so there is no whole server to back up. Run it again first (sudo talk-admin restore --overwrite "
+            "FILE): it begins with putting that in order")
+    sweep()
+
+
+def unfinished(target):
+    return target.with_name(f".{target.name}.partial"), target.with_name(f".{target.name}.db")
+
+
+def write_archive(target):
+    """The caller has the lock."""
+    pinned, store = STATE / ".backup", STATE / "synapse/media_store"
+    if pinned.exists():  # from one that was cut off
+        shutil.rmtree(pinned)
+    for leftover in unfinished(target):
         leftover.unlink(missing_ok=True)
+    needs = [(target.parent, archive_size())]
+    if os.path.lexists(store) and store.lstat().st_dev != STATE.stat().st_dev:
+        needs.append((STATE, size_of(store)))  # pin() has to copy
+    room("a backup", *needs)
+    try:
+        pinned.mkdir(mode=0o700)
+        pack(target, pinned)
+    finally:
+        shutil.rmtree(pinned, ignore_errors=True)
+
+
+def pack(target, pinned):
+    partial, dump = unfinished(target)
     private = lambda path, flags: os.open(path, flags | os.O_EXCL, 0o600)
     try:
         # The archive gets the media that is there now, even if Synapse deletes it during the dump, and what arrives
@@ -398,17 +467,25 @@ def pack(target, pinned):
         with open(dump, "wb", opener=private) as f:
             postgres("pg_dump", "-U", "synapse", "-Fc", "synapse", stdout=f)
         left_out = pin_media(pinned)
-        with open(partial, "wb", opener=private) as f, tarfile.open(fileobj=f, mode="w|") as tar:
-            manifest = json.dumps({"format": 1, "server_name": server_name()}).encode()
-            info = tarfile.TarInfo("manifest.json")
-            info.size, info.mode = len(manifest), 0o600
-            tar.addfile(info, io.BytesIO(manifest))
-            tar.add(dump, "db.dump")
-            for name in SECRET_FILES:
-                tar.add(SECRETS / name, f"secrets/{name}")
-            left_out += add_media(tar, pinned)
+        with open(partial, "wb", opener=private) as f:
+            with tarfile.open(fileobj=f, mode="w|") as tar:
+                manifest = json.dumps({"format": 1, "server_name": server_name(),
+                                       "database": int(sql("postgres", "SELECT pg_database_size('synapse')"))}).encode()
+                info = tarfile.TarInfo("manifest.json")
+                info.size, info.mode = len(manifest), 0o600
+                tar.addfile(info, io.BytesIO(manifest))
+                tar.add(dump, "db.dump")
+                for name in SECRET_FILES:
+                    tar.add(SECRETS / name, f"secrets/{name}")
+                left_out += add_media(tar, pinned)
             f.flush()
+            os.fsync(f.fileno())
         partial.rename(target)
+        folder = open_folder(target.parent.resolve())
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
         if left_out:
             print(f"talk-admin: left out {left_out} thing(s) in Synapse's media folder that are not files. Synapse makes no "
                   "links there: somebody may have broken into it.", file=sys.stderr)
@@ -426,7 +503,9 @@ def cmd_backup(args):
     target = args.file.absolute()
     if target.exists() and not args.replace:
         die(f"{target} exists; add --replace to write over it")
-    write_archive(target)
+    with locked():
+        ready_for_backup()
+        write_archive(target)
     print(f"{target}: keep it safe. It holds this server's keys, and whoever has it can become this server.")
 
 
@@ -464,17 +543,13 @@ UPDATE_COPIES = 3
 
 def cmd_before_update(args):
     """Used by install.sh: a backup that was read once, or an error. Prints only its name on stdout."""
-    media = sum(p.lstat().st_size for p in (STATE / "synapse").rglob("*"))
-    # The dump is there twice for a moment. 1 GiB stays free for the new version and the running server.
-    need = media + 2 * int(sql("postgres", "SELECT pg_database_size('synapse')")) + (1 << 30)
-    free = shutil.disk_usage(STATE).free
-    if free < need:
-        die(f"not enough room for a backup: it needs up to {need >> 20} MiB in {STATE}, and {free >> 20} MiB are free")
     folder = STATE / "before-update"
     folder.mkdir(mode=0o700, exist_ok=True)
     target = folder / time.strftime("update-%Y%m%d-%H%M%S.tar")
     try:
-        write_archive(target)
+        with locked():
+            ready_for_backup()
+            write_archive(target)
         check_archive(target)
     except BaseException:
         target.unlink(missing_ok=True)
@@ -497,16 +572,11 @@ def no_other_users(path):
     path.write_text(re.sub(r'^namespaces:\n  users:\n    - exclusive: false\n      regex: "\.\*"\n', "namespaces: {}\n", text, flags=re.M))
 
 
-def swap(work, undo):
-    """Put the restored database, keys and media in place. UNDO gets the way back, step by step."""
-    def move(source, target):
-        source.rename(target)
-        undo.append(lambda: target.rename(source))
+def swap(work):
+    """Put the restored database, keys and media in place.
 
-    def database(old, new):
-        rename_database(old, new)
-        undo.append(lambda: rename_database(new, old))
-
+    The power can go at any step. So the name "synapse" goes first and comes back last: in between Synapse cannot start on
+    a mixture. No file of ours is ever missing, and swap_back() sees from what is there how far this came."""
     old = work / "old"
     old.mkdir()
     owner = (SECRETS / "synapse.yaml").stat()
@@ -524,22 +594,112 @@ def swap(work, undo):
                 if error.errno != errno.ENOTSUP:  # a label from before, on a system without SELinux now
                     raise
                 label = None
-    database("synapse", "synapse_before")
-    database("synapse_restore", "synapse")
-    for name in SECRET_FILES:  # postgres.env stays this machine's own
+    for name in SECRET_FILES:
         new = work / "secrets" / name
         new.chmod(0o600)
         if name != "admin_token":
             os.chown(new, owner.st_uid, owner.st_gid)
-        move(SECRETS / name, old / name)
-        move(new, SECRETS / name)
+    os.sync()
+    rename_database("synapse", "synapse_before")
+    for name in SECRET_FILES:  # postgres.env stays this machine's own
+        os.link(SECRETS / name, old / name)
+        os.link(work / "secrets" / name, work / "next")
+        (work / "next").rename(SECRETS / name)
     media = STATE / "synapse/media_store"
     if os.path.lexists(media):
-        move(media, old / "media_store")
-    move(work / "media_store", media)
+        media.rename(old / "media_store")
+    (work / "media_store").rename(media)
+    os.sync()
+    rename_database("synapse_restore", "synapse")
+
+
+def swap_back(work, aside="synapse_restore"):
+    """Undo swap(), however far it came. The restored database gets the name ASIDE. Can itself be cut off and repeated."""
+    if "synapse" in databases():
+        rename_database("synapse", aside)
+    if work:
+        for name in SECRET_FILES:
+            if (work / "old" / name).exists():
+                (work / "old" / name).rename(SECRETS / name)
+        media = STATE / "synapse/media_store"
+        if os.path.lexists(media) and not os.path.lexists(work / "media_store"):
+            media.rename(work / "media_store")
+        if os.path.lexists(work / "old/media_store"):
+            (work / "old/media_store").rename(media)
+    os.sync()
+    rename_database("synapse_before", "synapse")
+
+
+def start_all():
+    """Does Synapse run?"""
+    up = synapse_up()
+    for name in ("livekit", "lkjwt"):
+        try:
+            service("start", name)
+        except subprocess.CalledProcessError as error:
+            print(f"talk-admin: {error}", file=sys.stderr)
+    return up
+
+
+def settle():
+    """Finish or undo a restore that was cut off. Deletes no data that Synapse ran on. Returns what the server has now."""
+    found, has = databases(), "the data it had"
+    if "synapse_before" in found:
+        print("An earlier restore was cut off. Putting that in order first.", flush=True)
+        work = next((w for w in works() if (w / "old").is_dir()), None)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        aside, kept = f"synapse_cut_off_{stamp}", STATE / "before-restore" / f"cut-off-{stamp}"
+        service("stop", "lkjwt", "synapse", "livekit")
+        # With both databases everything was in place, and Synapse may have been in use since the machine started again.
+        whole = "synapse" in found
+        finish = whole and synapse_up()
+        if finish:
+            has = "the data from the restore that was cut off earlier"
+        else:
+            service("stop", "synapse")
+            swap_back(work, aside)
+            has = "its old data"
+        if whole and work:
+            kept.parent.mkdir(mode=0o700, exist_ok=True)
+            work.rename(kept)
+        if finish:
+            os.sync()
+            rename_database("synapse_before", aside)
+            print("It had come to its end, so it counts: this server has the restored data.")
+        else:
+            print("It is undone: this server has its old data again.")
+        if whole:
+            print(f"The {'old' if finish else 'restored'} data is kept, in the database {aside}" + (f" and in {kept}" if work else "") +
+                  ". When you no longer need it:\n" + (f"  sudo rm -r {kept}\n" if work else "") +
+                  f"  sudo podman exec {PREFIX}-postgres dropdb -U synapse {aside}")
+        if not start_all():
+            print("Synapse does not start: journalctl -u novrin-talk-synapse -n 50")
+        sys.stdout.flush()
+    sql("postgres", "DROP DATABASE IF EXISTS synapse_restore")
+    sweep()
+    return has
+
+
+CAME_BACK = """The backup also brought back what was taken away since it was made: invite codes you had revoked, old passwords,
+and devices that were signed out, a stolen phone too. Do that again now:
+  sudo talk-admin invites                  which codes work; then: sudo talk-admin revoke CODE
+  sudo talk-admin reset-password USER      a new password, and all their devices are signed out"""
 
 
 def cmd_restore(args):
+    with locked():
+        # Not halfway: Ctrl-C would leave it cut off again.
+        before = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            has = settle()
+        except (OSError, subprocess.CalledProcessError) as error:
+            die(f"an earlier restore could not be put in order: {error}\nNothing was deleted. Is {PREFIX}-postgres running? Then try again")
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+        restore(args, has)
+
+
+def restore(args, has):
     with tarfile.open(args.file, mode="r:") as tar:
         first = tar.next()
         manifest = json.load(tar.extractfile(first)) if first and first.name == "manifest.json" else {}
@@ -551,11 +711,18 @@ def cmd_restore(args):
         people = sql("synapse", f"SELECT count(*) FROM users WHERE name <> '@{SERVICE_USER}:{server_name()}'")
         if people != "0" and not args.overwrite:
             die(f"this server already has {people} account(s). --overwrite replaces them, their messages and media")
+        try:
+            sizes = {info.name: info.size for info in tar}
+        except tarfile.TarError as error:
+            die(f"the backup is damaged: {error}")
+        # PostgreSQL writes the database to its log too. Older backups do not say how large it was.
+        database = manifest.get("database") or 10 * sizes.get("db.dump", 0)
+        room("this restore", (STATE, sum(sizes.values()) + 2 * database + (archive_size() if args.overwrite else 0)))
 
         # From here on everything ends below, with Synapse running on the new data or on the old.
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, lambda *_: sys.exit("talk-admin: interrupted"))
-        failed, undo, safety = None, [], None
+        failed, safety = None, None
         # Never in a folder that Synapse's user can write to: it could put links in root's way.
         work = Path(tempfile.mkdtemp(prefix=".restore-", dir=STATE))
         try:
@@ -571,12 +738,11 @@ def cmd_restore(args):
                 if (work / name).is_symlink() or not (work / name).is_file():
                     die(f"the backup is damaged: {name} is missing")
             no_other_users(work / "secrets/lkjwt.yaml")
-            sql("postgres", "DROP DATABASE IF EXISTS synapse_restore")
-            sql("postgres", "DROP DATABASE IF EXISTS synapse_before")
             sql("postgres", "CREATE DATABASE synapse_restore ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
             with open(work / "db.dump", "rb") as f:
                 postgres("pg_restore", "-U", "synapse", "-d", "synapse_restore", "--no-owner", "--single-transaction", stdin=f)
-            swap(work, undo)
+            (work / "db.dump").unlink()
+            swap(work)
             if not synapse_up():
                 die("Synapse does not start with this backup. Is it from a newer version?")
         except BaseException as error:  # Ctrl-C too
@@ -584,27 +750,21 @@ def cmd_restore(args):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
         try:
-            if failed and undo:
+            if failed and "synapse_before" in databases():  # settle() left none, so it is from this run
                 service("stop", "synapse")
-                while undo:
-                    undo[-1]()
-                    undo.pop()
+                swap_back(work)
         except (OSError, subprocess.CalledProcessError) as error:
-            die(f"{failed}\nPutting the old data back failed too: {error}\nNothing was deleted. The rest of the old data is in "
-                f"{work} and the database synapse_before" + (f", and all of it in {safety}" if safety else ""))
-        up = synapse_up()
-        for name in ("livekit", "lkjwt"):
-            try:
-                service("start", name)
-            except subprocess.CalledProcessError as error:
-                print(f"talk-admin: {error}", file=sys.stderr)
-        for name in ("synapse_restore", "synapse_before"):
-            sql("postgres", f"DROP DATABASE IF EXISTS {name}")
+            die(f"{failed}\nAfter that, going back failed too: {error}\nNothing was deleted. Run the same command again: it begins "
+                f"with putting this in order. Until then a part of the data is in {work}" + (f"; all of the old data is in {safety}" if safety else ""))
+        up = start_all()
+        sql("postgres", "DROP DATABASE IF EXISTS synapse_restore")
+        if not failed:
+            sql("postgres", "DROP DATABASE IF EXISTS synapse_before")
         shutil.rmtree(work)
     if failed:
-        die(f"{failed}\nNothing was restored. This server has its old data" +
+        die(f"{failed}\nNothing was restored. This server has {has}" +
             (" and runs as before." if up else ", but Synapse does not start: journalctl -u novrin-talk-synapse -n 50"))
-    print("Restored. Everyone can sign in as before.")
+    print(f"Restored. Everyone can sign in as they could when the backup was made.\n{CAME_BACK}")
     if safety:
         print(f"To undo it: sudo talk-admin restore --overwrite {safety}\nDelete that file when you no longer need it: "
               "it has the old messages and keys.")

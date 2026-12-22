@@ -83,15 +83,27 @@ sudo talk-admin restore /path/talk.tar    # refuses a server with accounts unles
 A restore stops Synapse and ends with it running on the restored data or, if anything goes wrong, on the old.
 `--overwrite` first writes everything that is here now to `/var/lib/novrin-talk/before-restore/` and prints the
 file's name; restoring that file with `--overwrite` undoes the restore. It takes as much space as the media.
-Delete it when you no longer need it. Losing power in the moment of the swap is the one case it does not undo by
-itself: then restore the safety copy.
+Delete it when you no longer need it. If there is not enough room, it says so before it stops anything.
+
+If the power goes during a restore, run the same command again: it first finishes or undoes the one that was cut off and
+says which. Until then no backup is made. If Synapse may already have run on the restored data, it deletes neither side:
+it names the folder and the database it kept, with the commands to delete them.
+
+**A restore also brings back what you took away since the backup:** revoked invite codes work again, old passwords too, and
+devices that were signed out, a stolen phone for example, are signed in again. Repeat it right after:
+
+```sh
+sudo talk-admin invites                   # which codes work; then: sudo talk-admin revoke CODE
+sudo talk-admin reset-password USER       # a new password, and all their devices are signed out
+```
 
 A backup runs while people use the server. It takes only files from Synapse's own media folder: it follows no links,
 and says so if it finds any.
 
 The file holds the server's keys: whoever has it can become this server. If Novrin Server's nightly backup
 exists, `install.sh` adds a fresh archive to it (`/var/lib/novrin-server/novrin-talk/talk.tar`), which
-takes as much disk space as the media again.
+takes as much disk space as the media again, and for as long as the new one is being written, twice as much. If less than
+that and 1 GiB is free, no new archive is made and the last one stays.
 
 To move: back up, run `install.sh` with the **same name** on the new machine, restore there, then change
 the router forwards. Turn the old one off first; two servers must not run under one name.

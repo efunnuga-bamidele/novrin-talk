@@ -189,6 +189,7 @@ class Backup(unittest.TestCase):
         self.module.SECRETS.mkdir()
         for name in self.module.SECRET_FILES:
             (self.module.SECRETS / name).write_text("ours")
+        self.module.sql = lambda *_: "1000"
         self.outside = self.dir / "outside"
         (self.outside / "aa").mkdir(parents=True)
         (self.outside / "aa/one").write_text("SECRET")
@@ -254,7 +255,6 @@ class Backup(unittest.TestCase):
         tool.write_text(f"#!/bin/sh\ncat >/dev/null\n{reader}\n")
         tool.chmod(0o755)
         self.module.postgres = lambda *_, stdout: stdout.write(b"dump")
-        self.module.sql = lambda *_: "1000"
         with mock.patch.dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}"), redirect_stdout(StringIO()) as said, \
                 mock.patch.object(self.module.shutil, "disk_usage", lambda _: mock.Mock(free=free)):
             self.module.cmd_before_update(mock.Mock(keep=keep))
@@ -276,6 +276,38 @@ class Backup(unittest.TestCase):
         new.write_bytes(whole[:len(whole) // 2])
         with mock.patch.dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}"), self.assertRaises((SystemExit, tarfile.TarError)):
             self.module.check_archive(new)
+
+    def test_a_backup_that_does_not_fit_leaves_the_last_one(self):
+        target = self.dir / "talk.tar"
+        target.write_text("yesterday")
+        with mock.patch.object(self.module.shutil, "disk_usage", lambda _: mock.Mock(free=(1 << 30) + 2000)), \
+                self.assertRaisesRegex(SystemExit, "not enough room"):
+            self.backup()
+        self.assertEqual({p.name for p in self.dir.iterdir()}, {"state", "outside", "talk.tar"})
+        self.assertEqual(target.read_text(), "yesterday")
+
+    def test_an_archive_is_on_the_disk_before_it_gets_its_name(self):
+        done, name = [], lambda fd: os.readlink(f"/proc/self/fd/{fd}").rpartition("/")[2]
+        WATCH.append(lambda event, args: event == "os.rename" and done.append("rename"))
+        with mock.patch("os.fsync", lambda fd: done.append((name(fd), os.fstat(fd).st_size > 5000 or os.path.isdir(f"/proc/self/fd/{fd}")))):
+            self.backup()
+        self.assertEqual(done, [(".talk.tar.partial", True), "rename", (self.dir.name, True)])
+
+    def test_leftovers_of_cut_off_runs_go_and_nothing_else(self):
+        state = self.dir / "state"
+        ours = ["before-update/.update-20260101-000000.tar.partial", "before-update/.update-20260101-000000.tar.db",
+                "before-restore/.talk-20260101-000000.tar.partial", ".restore-ab_4567z/secrets/admin_token"]
+        others = ["before-update/.holiday.tar.partial", "before-update/update-20260101-000000.tar", "before-restore/talk-20260101-000000.tar",
+                  "before-restore/cut-off-20260101_000000/old", ".restore-mine/file", ".restore-abcdefgh"]
+        for name in (*ours, *others):
+            (state / name).parent.mkdir(parents=True, exist_ok=True)
+            (state / name).write_text("x")
+        (state / ".restore-ijklmnop").symlink_to(self.outside)
+        self.before_update()
+        self.assertEqual([n for n in ours if (state / n).exists()], [])
+        self.assertFalse((state / ".restore-ab_4567z").exists())
+        self.assertEqual([n for n in others if not (state / n).exists()], [])
+        self.assertTrue((state / ".restore-ijklmnop").is_symlink() and (self.outside / "aa/one").exists())
 
     def test_setup_waits_for_the_user_directory(self):
         left = ["4", "1", "0"]
@@ -309,6 +341,211 @@ class Backup(unittest.TestCase):
         self.assertEqual(done[0], ("postgres", 973, 974))
         self.assertEqual(done[-1], ("synapse", 971, 972))
         self.assertEqual({d[0] for d in done}, {"postgres", "one", "aa", "local_content", "link", "media_store", "synapse"})
+
+
+class Restore(unittest.TestCase):
+    """restore, stopped as by a power cut at every step, on real files. A database is a file with its data as text."""
+
+    STEPS = {"os.rename", "os.link", "os.mkdir", "os.rmdir", "os.remove", "os.chmod", "os.chown", "os.truncate"}
+    CUT = 99
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name)
+        self.archives = self.top / "archives"
+        self.archives.mkdir()
+        self.server("new")
+        self.assertEqual(self.run_admin("backup", self.archives / "good.tar")[0], 0)
+        with tarfile.open(self.archives / "good.tar") as source, tarfile.open(self.archives / "bad.tar", "w") as target:
+            for item in source:
+                if item.name != "db.dump":
+                    target.addfile(item, source.extractfile(item))
+
+    def server(self, data):
+        """A server where everything says DATA."""
+        shutil.rmtree(self.top / "state", ignore_errors=True)
+        shutil.rmtree(self.top / "dbs", ignore_errors=True)
+        (self.top / "state/synapse/media_store/aa").mkdir(parents=True)
+        (self.top / "state/secrets").mkdir()
+        (self.top / "dbs").mkdir()
+        for name in ("state/synapse/media_store/aa/one", "dbs/synapse", *(f"state/secrets/{n}" for n in load().SECRET_FILES)):
+            (self.top / name).write_text(data)
+
+    def data(self):
+        """What Synapse would find if it started now; nothing without a database."""
+        if not (self.top / "dbs/synapse").exists():
+            return None
+        files = [self.top / "dbs/synapse", self.top / "state/synapse/media_store/aa/one", *(self.top / "state/secrets").iterdir()]
+        self.assertEqual(len(files), 6)
+        return "/".join(sorted({f.read_text() for f in files}))
+
+    def fakes(self, module, starts):
+        dbs = self.top / "dbs"
+
+        def failed(ok):
+            if not ok:
+                raise subprocess.CalledProcessError(1, "psql")
+
+        def sql(database, text):
+            failed((dbs / database).exists() or database == "postgres")
+            if names := re.fullmatch(r"ALTER DATABASE (\w+) RENAME TO (\w+)", text):
+                old, new = (dbs / n for n in names.groups())
+                failed(old.exists() and not new.exists())
+                old.rename(new)
+            elif name := re.fullmatch(r"DROP DATABASE IF EXISTS (\w+)", text):
+                (dbs / name[1]).unlink(missing_ok=True)
+            elif text.startswith("CREATE DATABASE synapse_restore "):
+                (dbs / "synapse_restore").touch(exist_ok=False)
+            elif "FROM pg_database" in text:
+                return "\n".join(["postgres", *(p.name for p in dbs.iterdir())])
+            else:
+                return "2" if "FROM users" in text else "1000"
+
+        def postgres(*args, stdin=None, stdout=None):
+            if args[0] == "pg_dump":
+                failed((dbs / "synapse").exists())
+                stdout.write((dbs / "synapse").read_bytes())
+            else:
+                (dbs / "synapse_restore").write_bytes(stdin.read())
+
+        def up():
+            data = self.data()
+            assert data in (None, "old", "new"), data
+            return data == "old" or data == "new" and starts
+        module.STATE, module.SECRETS, module.server_name = self.top / "state", self.top / "state/secrets", lambda: NAME
+        module.SYSTEMD, module.sql, module.postgres, module.synapse_up = False, sql, postgres, up
+        module.service = lambda action, *names: print(f"[{action} {' '.join(names)}]")
+
+    def run_admin(self, *args, starts=True, cut=0, free=1 << 40):
+        """In a process of its own, which ends just before change number CUT. Returns (exit code, what it said)."""
+        said = self.top / "said"
+        pid = os.fork()
+        if not pid:
+            code = 70
+            try:
+                module, left = load(), [cut]
+                self.fakes(module, starts)
+
+                def count(event, _):
+                    if event in self.STEPS:
+                        left[0] -= 1
+                        if not left[0]:
+                            sys.stdout.flush()
+                            os._exit(self.CUT)
+                with open(said, "w") as f, redirect_stdout(f), redirect_stderr(f), mock.patch("os.sync"), mock.patch("os.fsync"), \
+                        mock.patch("sys.argv", ["talk-admin", *map(str, args)]), \
+                        mock.patch.object(module.shutil, "disk_usage", lambda _: mock.Mock(free=free)):
+                    WATCH.append(count)
+                    try:
+                        module.main()
+                        code = 0
+                    except SystemExit as error:
+                        print(error)
+                        code = 1
+                    WATCH.clear()
+            except BaseException:
+                import traceback
+                said.write_text(said.read_text() + traceback.format_exc())
+            finally:
+                os._exit(code)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), said.read_text()
+
+    def restore(self, file="good.tar", **kw):
+        return self.run_admin("restore", "--overwrite", self.archives / file, **kw)
+
+    def tidy(self, said):
+        """In order, with no more leftovers, and what was said about it is true."""
+        dbs = {p.name: p.read_text() for p in (self.top / "dbs").iterdir()}
+        aside = {n for n in dbs if n.startswith("synapse_cut_off_")}
+        self.assertEqual(set(dbs) - aside, {"synapse"})
+        self.assertEqual([p.name for p in (self.top / "state").iterdir() if p.name.startswith((".restore", ".backup"))], [])
+        for name in aside:
+            self.assertIn(name, said)
+            folder = self.top / "state/before-restore" / name.removeprefix("synapse_").replace("_", "-", 1).replace("_", "-", 1)
+            self.assertTrue(folder.is_dir(), folder)
+            self.assertIn(str(folder), said)
+
+    def cuts(self, starts):
+        """Every state a cut can leave: (step, was the new data complete in place)."""
+        for step in range(1, 500):
+            self.server("old")
+            code, _ = self.restore(starts=starts, cut=step)
+            if code != self.CUT:
+                self.assertGreater(step, 40)
+                return
+            self.assertIn(self.data(), (None, "old", "new"), step)  # Synapse, started at boot, never gets a mixture
+            yield step
+
+    def test_a_cut_at_every_step_then_the_same_again(self):
+        for starts in (True, False):
+            for step in self.cuts(starts):
+                with self.subTest(step=step, starts=starts):
+                    code, said = self.restore(starts=starts)
+                    self.assertEqual((code, self.data()), (0, "new") if starts else (1, "old"), said)
+                    self.assertIn("Restored." if starts else "Nothing was restored. This server has ", said)
+                    self.tidy(said)
+
+    def test_a_cut_at_every_step_then_a_backup_that_cannot_be_used(self):
+        seen = set()
+        for starts in (True, False):
+            for step in self.cuts(starts):
+                with self.subTest(step=step, starts=starts):
+                    was = self.data()
+                    code, said = self.restore("bad.tar", starts=starts)
+                    self.assertEqual(code, 1, said)
+                    now = self.data()
+                    seen.add((was, starts, now))
+                    self.assertEqual(now, "new" if was == "new" and starts else "old", said)
+                    has = re.search("Nothing was restored. This server has (.*) and runs as before", said)[1]
+                    self.assertIn(has, ("the data it had", "its old data" if now == "old" else "the data from the restore that was cut off earlier"))
+                    self.assertEqual(has == "the data it had", "Putting that in order" not in said)
+                    self.tidy(said)
+        self.assertEqual(seen, {(None, True, "old"), (None, False, "old"), ("old", True, "old"), ("old", False, "old"),
+                                ("new", True, "new"), ("new", False, "old")})
+
+    def test_a_second_cut_while_the_first_is_put_in_order(self):
+        for starts in (True, False):
+            wanted, first = {None, "new"}, []
+            for step in self.cuts(starts):
+                if self.data() in wanted:
+                    wanted.discard(self.data())
+                    first.append(step)
+            self.assertEqual(len(first), 2)
+            for one in first:
+                for two in range(1, 500):
+                    self.server("old")
+                    self.restore(starts=starts, cut=one)
+                    code, _ = self.restore("bad.tar", starts=starts, cut=two)
+                    with self.subTest(one=one, two=two, starts=starts):
+                        self.assertIn(self.data(), (None, "old", "new"))
+                        again, said = self.restore(starts=starts)
+                        self.assertEqual((again, self.data()), (0, "new") if starts else (1, "old"), said)
+                        self.assertNotIn("synapse_before", os.listdir(self.top / "dbs"))
+                    if code != self.CUT:
+                        break
+
+    def test_no_backup_of_a_server_that_is_half_restored(self):
+        for _ in self.cuts(True):
+            if self.data() is None:
+                break
+        code, said = self.run_admin("backup", self.archives / "mixed.tar")
+        self.assertEqual(code, 1)
+        self.assertIn("a restore was cut off", said)
+        self.assertFalse((self.archives / "mixed.tar").exists())
+
+    def test_no_room_for_a_restore(self):
+        self.server("old")
+        code, said = self.restore(free=(1 << 30) + 2000)
+        self.assertEqual((code, self.data()), (1, "old"))
+        self.assertIn("not enough room for this restore", said)
+        self.assertNotIn("[stop", said)  # found out before anything was stopped
+
+    def test_a_restore_says_what_came_back(self):
+        self.server("old")
+        _, said = self.restore()
+        for text in ("revoke CODE", "talk-admin reset-password USER", "signed out", "old passwords"):
+            self.assertIn(text, said)
 
 
 class Install(unittest.TestCase):
