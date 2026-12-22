@@ -229,6 +229,29 @@ void main() {
     await client.connect('example.org');
   });
 
+  test('a server that wants a pause says how long', () async {
+    final client = await open();
+    await client.connect('example.org');
+    Matcher waits(Duration time) => throwsA(
+      isA<TooManyAttempts>().having((e) => e.retryAfter, 'retryAfter', time),
+    );
+
+    const refusal = {'errcode': 'M_LIMIT_EXCEEDED', 'error': 'Too fast'};
+    answers['/login'] = (_) => json(429, {...refusal, 'retry_after_ms': 7000});
+    await expectLater(
+      client.login('ada', 'password'),
+      waits(const Duration(seconds: 7)),
+    );
+
+    // The SDK's exception does not have the headers.
+    answers['/login'] = (_) =>
+        http.Response(jsonEncode(refusal), 429, headers: {'retry-after': '30'});
+    await expectLater(
+      client.login('ada', 'password'),
+      waits(const Duration(seconds: 30)),
+    );
+  });
+
   test('a session without its keys is reported and kept', () async {
     await storeSession(olmAccount: null);
     Future<Map<String, Object?>?> stored() =>

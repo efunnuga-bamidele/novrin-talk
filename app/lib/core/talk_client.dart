@@ -190,7 +190,7 @@ class TalkClient {
     if (_raw.rejected) await _requireOwnServer(url);
     // Not with the SDK's client, which would take over the address and so send
     // it the token of a session.
-    final api = matrix.MatrixApi(homeserver: url, httpClient: _http);
+    final api = _Api(homeserver: url, httpClient: _http);
     if (!await _supportsVersionOf(api)) throw const ServerUnreachable();
     _server = url;
   });
@@ -221,7 +221,7 @@ class TalkClient {
     final code = inviteCode.trim();
     final server = await _serverForSignIn();
     if (_raw.rejected) throw OtherAccountOnDevice(_raw.userID!.localpart);
-    final api = matrix.MatrixApi(homeserver: server, httpClient: _http);
+    final api = _Api(homeserver: server, httpClient: _http);
 
     final account = await _createAccount(api, server, code, username, password);
     api.accessToken = account.accessToken;
@@ -242,10 +242,7 @@ class TalkClient {
   /// with all its messages and keys, and throws [OtherAccountOnDevice] if it is
   /// another user who signs in.
   Future<void> login(String username, String password) => _exclusive(() async {
-    final api = matrix.MatrixApi(
-      homeserver: await _serverForSignIn(),
-      httpClient: _http,
-    );
+    final api = _Api(homeserver: await _serverForSignIn(), httpClient: _http);
     final keptUser = _raw.rejected ? _raw.userID : null;
     final account = await api.login(
       matrix.AuthenticationTypes.password,
@@ -652,10 +649,30 @@ class TalkClient {
       error is matrix.ClientInitException ? error.originalException : error;
 }
 
+/// Keeps the headers of a refusal for asking too often, which the SDK drops:
+/// [mapAuthError] looks there for the time to wait.
+mixin _KeepsRetryAfter on matrix.MatrixApi {
+  @override
+  Never unexpectedResponse(http.BaseResponse response, Uint8List body) {
+    try {
+      super.unexpectedResponse(response, body);
+    } on matrix.MatrixException catch (e) {
+      if (response.statusCode == 429) {
+        e.response = http.Response('', 429, headers: response.headers);
+      }
+      rethrow;
+    }
+  }
+}
+
+class _Api extends matrix.MatrixApi with _KeepsRetryAfter {
+  _Api({super.homeserver, super.httpClient});
+}
+
 /// The SDK empties the store whenever a session fails to start or the server
 /// rejects it, and with it the only copy of the account's message keys. This
 /// one does so only for a new session, which has none yet, and at logout.
-class _SdkClient extends matrix.Client {
+class _SdkClient extends matrix.Client with _KeepsRetryAfter {
   _SdkClient(
     super.clientName, {
     required super.database,
