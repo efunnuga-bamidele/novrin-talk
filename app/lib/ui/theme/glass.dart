@@ -341,6 +341,7 @@ class _OrbButtonState extends State<OrbButton>
     parent: _breath,
     curve: Curves.easeInOut,
   );
+  var _breathes = false;
   late final _states = WidgetStatesController({
     if (widget.onPressed == null) WidgetState.disabled,
   });
@@ -366,11 +367,16 @@ class _OrbButtonState extends State<OrbButton>
     _syncBreath();
   }
 
+  /// Two breaths each time the button appears or is switched on, then rest:
+  /// an endless animation would keep the whole app drawing frames.
   void _syncBreath() {
-    if (widget.onPressed == null || TalkMotion.reduced(context)) {
+    final breathes = widget.onPressed != null && !TalkMotion.reduced(context);
+    if (breathes == _breathes) return;
+    _breathes = breathes;
+    if (breathes) {
+      _breath.repeat(reverse: true, count: 4);
+    } else {
       _breath.value = 0;
-    } else if (!_breath.isAnimating) {
-      _breath.repeat(reverse: true);
     }
   }
 

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:material_ui/material_ui.dart';
 
 /// The four colour styles. The default is [navyTeal].
@@ -291,12 +293,19 @@ class TalkTokens extends ThemeExtension<TalkTokens> {
 
   /// Picks the same slot for the same text on every device and every run,
   /// which `String.hashCode` does not promise.
+  ///
+  /// 32-bit FNV-1a over the UTF-8 bytes, then MurmurHash3's final mix so that
+  /// the remainder depends on every bit. Changing this changes everybody's
+  /// colour.
   static int stableIndex(String text, int length) {
-    var hash = 0;
-    for (final unit in text.codeUnits) {
-      hash = (hash * 31 + unit) & 0x3FFFFFFF;
+    const mask = 0xFFFFFFFF;
+    var hash = 0x811C9DC5;
+    for (final byte in utf8.encode(text)) {
+      hash = ((hash ^ byte) * 0x01000193) & mask;
     }
-    return hash % length;
+    hash = ((hash ^ (hash >> 16)) * 0x85EBCA6B) & mask;
+    hash = ((hash ^ (hash >> 13)) * 0xC2B2AE35) & mask;
+    return (hash ^ (hash >> 16)) % length;
   }
 
   @override

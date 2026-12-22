@@ -130,10 +130,47 @@ void main() {
     }
   });
 
-  test('a person keeps their colour slot', () {
-    expect(TalkTokens.stableIndex('@nana:talk.example.org', 6), 4);
-    final dark = TalkTokens.of(TalkStyle.ember, Brightness.dark);
-    expect(dark.nameColors, contains(dark.nameColor('@ada:talk.example.org')));
+  group('colour slot', () {
+    int slot(String name) =>
+        TalkTokens.stableIndex('@$name:talk.example.org', 6);
+
+    test('is the same on every device and every run', () {
+      // Worked out by a separate program, so a change of hash shows up here:
+      // it would give everybody another colour.
+      expect(['nana', 'ada', 'tobias', 'juno', 'zoë'].map(slot), [
+        0,
+        3,
+        2,
+        5,
+        3,
+      ]);
+      final dark = TalkTokens.of(TalkStyle.ember, Brightness.dark);
+      expect(
+        dark.nameColor('@ada:talk.example.org'),
+        dark.nameColors[slot('ada')],
+      );
+    });
+
+    test('spreads people evenly', () {
+      for (final length in [2, 6, 8]) {
+        final counts = List.filled(length, 0);
+        for (var i = 0; i < 6000; i++) {
+          // The digits always add up to 36, which a hash that only sums the
+          // letters puts into one slot.
+          final id = '@${'$i'.padLeft(4, '0')}.${9999 - i}:talk.example.org';
+          counts[TalkTokens.stableIndex(id, length)]++;
+        }
+        final even = 6000 / length;
+        for (final count in counts) {
+          expect(count, closeTo(even, even * .1), reason: '$counts');
+        }
+      }
+    });
+
+    test('depends on the order of the letters', () {
+      final slots = {for (final id in ['abe', 'aeb', 'bae', 'bea']) slot(id)};
+      expect(slots, {5, 3, 2});
+    });
   });
 
   testWidgets('durations are zero when animations are off', (tester) async {

@@ -197,23 +197,50 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('breathes, and holds still with reduced motion', (
-      tester,
-    ) async {
-      Widget orb({required bool still}) => themed(
-        OrbButton(label: 'New chat', onPressed: () {}, child: const Text('N')),
-        reduceMotion: still,
-      );
+    Widget breathing({bool still = false, bool enabled = true}) => themed(
+      OrbButton(
+        label: 'New chat',
+        onPressed: enabled ? () {} : null,
+        child: const Text('N'),
+      ),
+      reduceMotion: still,
+    );
+
+    testWidgets('breathes for a moment, then rests', (tester) async {
+      await tester.pumpWidget(breathing());
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.hasRunningAnimations, isTrue);
+
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pump();
+      expect(tester.hasRunningAnimations, isFalse);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      // A rebuild is not a new appearance. (The theme animates for .2 s.)
+      await tester.pumpWidget(breathing());
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(tester.hasRunningAnimations, isFalse);
+
+      // Being switched on again is.
+      await tester.pumpWidget(breathing(enabled: false));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(breathing());
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.hasRunningAnimations, isTrue);
+    });
+
+    testWidgets('holds still with reduced motion', (tester) async {
       Duration press() =>
           tester.widget<AnimatedScale>(find.byType(AnimatedScale)).duration;
 
-      await tester.pumpWidget(orb(still: false));
+      await tester.pumpWidget(breathing());
       await tester.pump(const Duration(seconds: 1));
       expect(tester.hasRunningAnimations, isTrue);
       expect(press(), TalkMotion.press);
 
-      await tester.pumpWidget(orb(still: true));
-      await tester.pumpAndSettle();
+      await tester.pumpWidget(breathing(still: true));
+      await tester.pump(const Duration(seconds: 1));
       expect(tester.hasRunningAnimations, isFalse);
       expect(press(), Duration.zero);
     });
