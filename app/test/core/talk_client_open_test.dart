@@ -162,6 +162,21 @@ void main() {
       await expectWorking(await open());
     });
 
+    test('refused while opening waits for a client to be closed', () async {
+      final first = await open();
+      final closed = first.dispose();
+      var opened = false;
+      final opening = Future.wait([open(), open()])
+          .whenComplete(() => opened = true);
+      // At every moment until then: the store is free for part of the time.
+      while (!opened) {
+        await expectLater(deleteStore(), throwsA(isA<StoreInUse>()));
+        await Future<void>.delayed(Duration.zero);
+      }
+      await closed;
+      await expectWorking((await opening).first);
+    });
+
     test('errors are typed', () async {
       await (await open()).dispose();
       await expectLater(

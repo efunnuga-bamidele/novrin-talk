@@ -215,5 +215,6 @@ class BootNotifier extends Notifier<BootState> {
   bool _deletingHelps(Object problem) =>
       problem is SessionUnreadable ||
       problem is StoreKeyMissing ||
+      problem is StoreKeyUnreadable ||
       problem is StoreKeyWrong;
 }

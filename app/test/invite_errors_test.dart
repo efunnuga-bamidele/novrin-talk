@@ -99,7 +99,6 @@ void main() {
         wait(inHeader: HttpDate.format(date))!.inSeconds,
         closeTo(600, 30),
       );
-      expect(wait(inHeader: 'Wed, 21 Oct 2015 07:28:00 GMT'), Duration.zero);
       expect(
         wait(inHeader: 'Wed, 21 Oct 2215 07:28:00 GMT'),
         const Duration(hours: 1),
@@ -110,7 +109,6 @@ void main() {
       const hour = Duration(hours: 1);
       final huge = '9' * 400;
       expect(wait(inBody: 0), Duration.zero);
-      expect(wait(inBody: -5000), Duration.zero);
       expect(wait(inBody: 3600001), hour);
       expect(wait(inBody: 9223372036854775807), hour);
       expect(wait(inHeader: '0'), Duration.zero);
@@ -135,6 +133,15 @@ void main() {
         expect(wait(inHeader: header), isNull, reason: header);
       }
       expect(const TooManyAttempts().retryAfter, isNull);
+    });
+
+    test('a negative time is as good as none', () {
+      const past = 'Wed, 21 Oct 2015 07:28:00 GMT';
+      expect(wait(inBody: -5000), isNull);
+      expect(wait(inBody: -0.5), isNull);
+      expect(wait(inHeader: past), isNull);
+      expect(wait(inBody: -5000, inHeader: '90'), wait(inHeader: '90'));
+      expect(wait(inBody: -5000, inHeader: past), isNull);
     });
   });
 

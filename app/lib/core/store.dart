@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -55,12 +56,23 @@ class KeystoreUnavailable extends TalkStoreError {
       );
 }
 
+/// The OS keystore works, but can't decrypt the key any more, for example
+/// because its own key was replaced. Only Android reports this clearly; whatever
+/// may be temporary is [KeystoreUnavailable].
+class StoreKeyUnreadable extends TalkStoreError {
+  const StoreKeyUnreadable()
+    : super(
+        "The key that opens your messages can't be read. Nothing was deleted. "
+        'Try again, and if that does not help, restart the phone.',
+      );
+}
+
 /// The store opened, but the signed-in session in it can't be used.
 class SessionUnreadable extends TalkStoreError {
   const SessionUnreadable()
     : super(
-        "Your account on this device can't be opened. Nothing was deleted. "
-        'Close Novrin Talk and try again.',
+        "Your account on this device can't be opened. Close Novrin Talk and "
+        'try again.',
       );
 }
 
@@ -79,8 +91,7 @@ class StorageUnavailable extends TalkStoreError {
   const StorageUnavailable()
     : super(
         "Novrin Talk can't use its storage. The disk may be full, or the app "
-        'may not have access to it. Nothing was deleted. Try again after '
-        'checking that.',
+        'may not have access to it. Try again after checking that.',
       );
 }
 
@@ -99,7 +110,7 @@ const _keyLength = 32;
 /// Where the 32-byte key of the encrypted store comes from.
 abstract class StoreKeyProvider {
   /// Throws [StoreKeyMissing] when there is no key and [createIfMissing] is
-  /// false.
+  /// false. A key that is there but can't be read is never replaced.
   Future<Uint8List> key({bool createIfMissing = true});
 
   /// Deletes the key, if there is one. What it encrypted can't be read again.
@@ -115,6 +126,14 @@ class SecureStorageKeyProvider implements StoreKeyProvider {
   /// place, and is tried after such an error too.
   static const androidOptions = AndroidOptions(
     resetOnError: false,
+    migrateOnAlgorithmChange: false,
+  );
+
+  /// For [delete] only. The plugin unwraps its own key before it does anything,
+  /// a deletion included. When it can't, it has to throw away all it holds,
+  /// which is nothing but our key.
+  static const _resetOptions = AndroidOptions(
+    resetOnError: true,
     migrateOnAlgorithmChange: false,
   );
 
@@ -144,6 +163,10 @@ class SecureStorageKeyProvider implements StoreKeyProvider {
       return _decode(created);
     } on TalkStoreError {
       rethrow;
+    } on PlatformException catch (e) {
+      throw _cannotDecrypt(e)
+          ? const StoreKeyUnreadable()
+          : const KeystoreUnavailable();
     } on Exception {
       throw const KeystoreUnavailable();
     }
@@ -152,7 +175,12 @@ class SecureStorageKeyProvider implements StoreKeyProvider {
   @override
   Future<void> delete() async {
     try {
-      await _storage.delete(key: _name);
+      try {
+        await _storage.delete(key: _name);
+      } on PlatformException catch (e) {
+        if (!_cannotDecrypt(e)) rethrow;
+        await _storage.delete(key: _name, aOptions: _resetOptions);
+      }
       // As in [key]: success may be reported for nothing.
       if (await _storage.read(key: _name) == null) return;
     } on Exception {
@@ -160,6 +188,31 @@ class SecureStorageKeyProvider implements StoreKeyProvider {
     }
     throw const KeystoreUnavailable();
   }
+
+  /// Whether [e] says that what is stored can't be decrypted. The Android plugin
+  /// has one code for everything, and one message for a wrong key and a locked
+  /// keystore, so only the classes in the stack trace tell them apart.
+  ///
+  /// Not an InvalidKeyException as such, nor an IllegalBlockSizeException:
+  /// Android also throws those when the keystore is locked or fails.
+  static bool _cannotDecrypt(PlatformException e) {
+    final trace = e.details;
+    return e.code == 'Exception encountered' &&
+        trace is String &&
+        _thrown.allMatches(trace).any((m) => _undecryptable.contains(m[1]));
+  }
+
+  /// The class of an exception or of a cause of it, in a Java stack trace.
+  static final _thrown = RegExp(
+    r'^(?:Caused by: )?([\w.$]+)(?=:|$)',
+    multiLine: true,
+  );
+
+  static const _undecryptable = {
+    'javax.crypto.AEADBadTagException',
+    'javax.crypto.BadPaddingException',
+    'android.security.keystore.KeyPermanentlyInvalidatedException',
+  };
 
   static Uint8List _decode(String stored) {
     try {
@@ -285,8 +338,9 @@ Future<void> deleteTalkStore(
 /// to be on the disk before the key goes: a power cut could otherwise bring the
 /// old database back beside a new key, which looks like a damaged store.
 ///
-/// A key that was damaged before is the exception to 1: until it is deleted
-/// too, opening goes on failing with [StoreKeyWrong].
+/// A key that was damaged or unreadable before is the exception to 1: until it
+/// is deleted too, opening goes on failing with [StoreKeyWrong] or
+/// [StoreKeyUnreadable].
 Future<void> _delete(
   String path,
   Directory directory,
@@ -298,6 +352,8 @@ Future<void> _delete(
     // The keystore answered, which is all that matters here.
   } on StoreKeyWrong {
     // Likewise.
+  } on StoreKeyUnreadable {
+    // Likewise. Not so KeystoreUnavailable, which may be over soon.
   }
 
   await _deleteFile(path);

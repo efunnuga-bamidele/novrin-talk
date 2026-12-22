@@ -139,10 +139,11 @@ TalkAuthError mapAuthError(MatrixException e) => switch (e.errcode) {
 
 Duration? _retryAfter(MatrixException e) {
   final milliseconds = switch (e.raw['retry_after_ms']) {
-    final num inBody => inBody,
+    final num inBody when inBody >= 0 => inBody,
     _ => _parseRetryAfter(e.response?.headers['retry-after']),
   };
-  if (milliseconds == null) return null;
+  // A date in the header can be over.
+  if (milliseconds == null || milliseconds < 0) return null;
   // Before it is rounded: a number in JSON can be infinite.
   final limited = milliseconds.clamp(0, Duration.millisecondsPerHour);
   return Duration(milliseconds: limited.round());

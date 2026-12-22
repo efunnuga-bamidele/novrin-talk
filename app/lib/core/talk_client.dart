@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -16,6 +17,7 @@ import 'pending_registration.dart';
 import 'server_address.dart';
 import 'store.dart';
 import 'talk_auth_error.dart';
+import 'talk_room_error.dart';
 
 export 'store.dart' show TalkStoreError;
 export 'talk_auth_error.dart';
@@ -50,9 +52,9 @@ class TalkClient {
   /// that was closed stays until the next [open].
   static final _clients = <String, Future<TalkClient>>{};
 
-  /// The paths of [_clients] that are not open yet. They may not have the lock
-  /// of the store so far.
-  static final _opening = <String>{};
+  /// The path of each [open] that has not returned yet, once per call. It may
+  /// not have the lock of the store so far, or be waiting for a [dispose].
+  static final _opening = <String>[];
 
   final _SdkClient _raw;
   final PendingRegistrations _pending;
@@ -87,9 +89,11 @@ class TalkClient {
     Future<void> Function() initEncryption = flutter_vodozemac.init,
     @visibleForTesting http.Client? transport,
   }) async {
+    String? path;
     try {
       directory ??= await getApplicationSupportDirectory();
-      final path = '${directory.path}/$name.db';
+      path = '${directory.path}/$name.db';
+      _opening.add(path);
       while (_clients.containsKey(path)) {
         final current = _clients[path]!;
         final client = await current;
@@ -102,14 +106,11 @@ class TalkClient {
 
       final client = _open(name, keys, directory, initEncryption, transport);
       _clients[path] = client;
-      _opening.add(path);
       try {
         return await client;
       } catch (_) {
         if (identical(_clients[path], client)) _clients.remove(path);
         rethrow;
-      } finally {
-        _opening.remove(path);
       }
     } on FileSystemException {
       throw const StorageUnavailable();
@@ -117,6 +118,8 @@ class TalkClient {
       throw const StorageUnavailable();
     } on DatabaseException {
       throw const StorageUnavailable();
+    } finally {
+      _opening.remove(path);
     }
   }
 
@@ -719,7 +722,45 @@ class _SdkClient extends matrix.Client with _KeepsRetryAfter {
     required super.database,
     required http.Client super.httpClient,
     super.logLevel,
-  }) : super(onSoftLogout: (client) => (client as _SdkClient)._reject());
+  }) : super(onSoftLogout: (client) => (client as _SdkClient)._reject()) {
+    httpClient = _EncryptedRoomsOnly(httpClient, _isEncrypted);
+  }
+
+  /// False too if the room or its encryption isn't known.
+  bool _isEncrypted(String roomId) =>
+      getRoomById(matrix.RoomId(roomId))?.encryptionAlgorithm ==
+      matrix.AlgorithmTypes.megolmV1AesSha2;
+
+  /// Sending waits for [userDeviceKeysLoading], which the SDK only sets at the
+  /// start. While it fetches the devices of someone new, it takes them to have
+  /// none, and they could never read what is sent in that moment.
+  @override
+  Future<void> updateUserDeviceKeys({Set<String>? additionalUsers}) {
+    final update = super.updateUserDeviceKeys(additionalUsers: additionalUsers);
+    userDeviceKeysLoading = Future.wait([?userDeviceKeysLoading, update]);
+    return update;
+  }
+
+  /// The SDK reports what it is about to send as a sync of its own. A file has
+  /// to be refused here: it is uploaded, readable, before its message is sent.
+  @override
+  Future<void> handleSync(
+    matrix.SyncUpdate sync, {
+    matrix.Direction? direction,
+  }) async {
+    for (final MapEntry(key: roomId, value: room)
+        in (sync.rooms?.join ?? const {}).entries) {
+      final sending = (room.timeline?.events ?? const []).any(
+        (event) =>
+            event.unsigned?[matrix.messageSendingStatusKey] ==
+            matrix.EventStatus.sending.intValue,
+      );
+      if (sync.nextBatch.isEmpty && sending && !_isEncrypted(roomId)) {
+        throw _NotSentUnencrypted();
+      }
+    }
+    await super.handleSync(sync, direction: direction);
+  }
 
   /// Whether the session being started is a new one.
   bool startingNew = false;
@@ -765,4 +806,65 @@ class _SdkClient extends matrix.Client with _KeepsRetryAfter {
   @override
   Future<void> dispose({bool closeDatabase = true}) =>
       closing ??= super.dispose(closeDatabase: closeDatabase);
+}
+
+/// Refuses to send readable text, files, reactions or reasons to a room that
+/// isn't known to be encrypted, where the SDK would send them as they are.
+///
+/// Done on the requests because some calls of the SDK that send to a room are
+/// extension methods, which can't be overridden.
+class _EncryptedRoomsOnly extends http.BaseClient {
+  _EncryptedRoomsOnly(this._inner, this._isEncrypted);
+
+  final http.Client _inner;
+  final bool Function(String roomId) _isEncrypted;
+
+  /// What the SDK leaves readable in encrypted rooms as well.
+  static const _neverEncrypted = {
+    matrix.EventTypes.Reaction,
+    matrix.EventTypes.GroupCallMemberReaction,
+  };
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!_mayBeSent(request)) throw _NotSentUnencrypted();
+    return _inner.send(request);
+  }
+
+  bool _mayBeSent(http.BaseRequest request) {
+    // .../rooms/{room}/send/{type}/{id} or .../rooms/{room}/redact/{event}/{id}
+    final path = request.url.pathSegments;
+    final at = path.length - 5;
+    if (at < 0 || path[at] != 'rooms') return true;
+    final [room, action, type, _] = path.sublist(at + 1);
+    if (action != 'send' && action != 'redact') return true;
+    final content =
+        jsonDecode((request as http.Request).body) as Map<String, Object?>;
+    if (action == 'redact') {
+      return content.keys.every((key) => key == 'with_rel_types') ||
+          _isEncrypted(room);
+    }
+    if (type == matrix.EventTypes.Encrypted) {
+      return content['algorithm'] == matrix.AlgorithmTypes.megolmV1AesSha2 &&
+          content['ciphertext'] is String;
+    }
+    return _neverEncrypted.contains(type) && _isEncrypted(room);
+  }
+
+  @override
+  void close() => _inner.close();
+}
+
+/// The SDK tries again for a minute, and then says nothing, unless the error
+/// is a refusal by the server.
+class _NotSentUnencrypted extends matrix.MatrixException
+    implements RoomNotEncrypted {
+  _NotSentUnencrypted()
+    : super.fromJson({
+        'errcode': 'M_FORBIDDEN',
+        'error': const RoomNotEncrypted().message,
+      });
+
+  @override
+  String get message => errorMessage;
 }

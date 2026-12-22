@@ -140,7 +140,11 @@ void main() {
       });
     }
 
-    for (final problem in const [StoreKeyMissing(), StoreKeyWrong()]) {
+    for (final problem in const [
+      StoreKeyMissing(),
+      StoreKeyUnreadable(),
+      StoreKeyWrong(),
+    ]) {
       testWidgets('${problem.runtimeType}: starting afresh asks first', (
         tester,
       ) async {
