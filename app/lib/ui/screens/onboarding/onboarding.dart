@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -6,6 +8,7 @@ import '../../theme/glass.dart';
 import 'account_form.dart';
 import 'onboarding_controller.dart';
 import 'parts.dart';
+import 'photo_field.dart';
 
 enum _Step { welcome, create, signIn }
 
@@ -29,6 +32,7 @@ class _OnboardingState extends ConsumerState<Onboarding> {
   final _displayName = TextEditingController();
   final _newPassword = TextEditingController();
   final _password = TextEditingController();
+  Uint8List? _photo;
 
   late var _serverShown = _offered.isEmpty;
   var _step = _Step.welcome;
@@ -135,10 +139,18 @@ class _OnboardingState extends ConsumerState<Onboarding> {
               onShowServer: showServer,
               action: 'Join',
               sending: 'Creating your account',
-              note: const Fact(
-                Icons.info_outline_rounded,
-                'Keep your password somewhere safe. A new password would not '
-                'open your old messages, and nobody can reset that for you.',
+              note: Column(
+                children: [
+                  PhotoField(
+                    photo: _photo,
+                    onChanged: (photo) => setState(() => _photo = photo),
+                  ),
+                  const Fact(
+                    Icons.info_outline_rounded,
+                    'Keep your password somewhere safe. A new password would not '
+                    'open your old messages, and nobody can reset that for you.',
+                  ),
+                ],
               ),
               onSend: () => controller.createAccount(
                 server: _server.text,
@@ -146,6 +158,7 @@ class _OnboardingState extends ConsumerState<Onboarding> {
                 username: _username.text,
                 displayName: _displayName.text,
                 password: _newPassword.text,
+                photo: _photo,
               ),
             ),
           ],

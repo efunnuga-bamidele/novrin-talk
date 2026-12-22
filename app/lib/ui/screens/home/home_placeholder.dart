@@ -2,8 +2,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/boot.dart';
+import '../../../core/profile_photo.dart';
 import '../../shell.dart';
 import '../../theme/emblem.dart';
+import '../../theme/glass.dart';
 import '../onboarding/parts.dart';
 
 /// Stands in for the chat list.
@@ -37,6 +39,12 @@ class HomePlaceholder extends ConsumerWidget {
                 ),
               ],
             ),
+            if (ref.watch(photoUploadProvider) case final upload?
+                when upload.userId == userId)
+              Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: PhotoUploadCard(upload),
+              ),
             const SizedBox(height: 24),
             Text('Your chats will be here.', style: text.bodyLarge),
             const SizedBox(height: 24),
@@ -55,6 +63,46 @@ class HomePlaceholder extends ConsumerWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// What became of the photo picked at sign-up. The account works without it.
+class PhotoUploadCard extends ConsumerWidget {
+  const PhotoUploadCard(this.upload, {super.key});
+
+  final PhotoUpload upload;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final photo = ref.read(photoUploadProvider.notifier);
+    return GlassCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Notice(
+            upload.failed
+                ? "Your account is ready, but your photo couldn't be sent."
+                : 'Sending your photo',
+            isError: upload.failed,
+          ),
+          if (upload.failed)
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 8,
+              children: [
+                TextButton(
+                  onPressed: photo.retry,
+                  child: const Text('Try again'),
+                ),
+                TextButton(
+                  onPressed: photo.skip,
+                  child: const Text('Go on without a photo'),
+                ),
+              ],
+            ),
+        ],
       ),
     );
   }

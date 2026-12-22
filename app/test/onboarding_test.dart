@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
@@ -29,6 +30,7 @@ void main() {
     String offered = server,
     Size size = const Size(400, 860),
     double scale = 1,
+    List<Object?> photos = const [],
   }) async {
     tester.view
       ..devicePixelRatio = 1
@@ -40,6 +42,7 @@ void main() {
       await talkApp(
         source: source ?? FakeSource(session: session),
         offeredServer: offered,
+        photos: photos,
       ),
     );
     await tester.pumpAndSettle();
@@ -510,6 +513,107 @@ void main() {
         tester.takeAnnouncements().map((a) => a.message),
         contains(startsWith(const ServerUnreachable().message)),
       );
+    });
+  });
+
+  group('the photo', () {
+    const add = 'Add a photo (optional)';
+    const failed = "Your account is ready, but your photo couldn't be sent.";
+    // One pixel.
+    final photo = base64Decode(
+      'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+    );
+
+    testWidgets('is set once the account is there', (tester) async {
+      session.answers.add(const InviteInvalid());
+      await start(tester, photos: [photo]);
+      await fillCreate(tester);
+      expect(
+        find.text('The server, and the people on it, can see your photo.'),
+        findsOneWidget,
+      );
+      await tapText(tester, add);
+      expect(find.bySemanticsLabel('Your photo'), findsOneWidget);
+      await tap(tester, orb());
+      expect(session.calls.last, registered);
+      await tap(tester, orb());
+      expect(session.calls.skip(4), [registered, 'photo $photo']);
+      expect(find.byType(TalkShell), findsOneWidget);
+      expect(find.textContaining('photo'), findsNothing);
+    });
+
+    testWidgets('can be left out, or taken back', (tester) async {
+      await start(tester, photos: [null, photo]);
+      await fillCreate(tester);
+      await tapText(tester, add);
+      await tapText(tester, add);
+      await tapText(tester, 'Remove photo');
+      expect(find.text(add), findsOneWidget);
+      await tap(tester, orb());
+      expect(session.calls.last, registered);
+      expect(find.byType(TalkShell), findsOneWidget);
+    });
+
+    testWidgets('a picture that can not be read is not the end', (
+      tester,
+    ) async {
+      await start(tester, photos: [Exception('secret')]);
+      await fillCreate(tester);
+      await tapText(tester, add);
+      expect(find.textContaining("That picture can't be used"), findsOne);
+      expect(find.textContaining('secret'), findsNothing);
+      await tap(tester, orb());
+      expect(find.byType(TalkShell), findsOneWidget);
+    });
+
+    testWidgets('failing to send it does not fail the sign-up', (tester) async {
+      session.photoAnswers.addAll(const [
+        ServerUnreachable(),
+        AuthRefused('M'),
+      ]);
+      await start(tester, photos: [photo]);
+      await fillCreate(tester);
+      await tapText(tester, add);
+      await tap(tester, orb());
+      expect(find.byType(TalkShell), findsOneWidget);
+      expect(find.text(failed), findsOneWidget);
+      await tapText(tester, 'Try again');
+      expect(find.text(failed), findsOneWidget);
+      await tapText(tester, 'Try again');
+      expect(find.text(failed), findsNothing);
+      expect(session.calls.where((c) => c == 'photo $photo'), hasLength(3));
+    });
+
+    testWidgets('one that failed is not for the next account', (tester) async {
+      session.photoAnswers.addAll(const [ServerUnreachable()]);
+      await start(tester, photos: [photo]);
+      await fillCreate(tester);
+      await tapText(tester, add);
+      await tap(tester, orb());
+      await tapText(tester, 'Sign out');
+      await tapText(tester, 'Sign out and delete');
+      await tapText(tester, 'I already have an account');
+      await tester.enterText(field('Username'), 'ada');
+      await tester.enterText(field('Password'), 'secret');
+      await tap(tester, orb());
+      expect(find.byType(TalkShell), findsOneWidget);
+      expect(find.text(failed), findsNothing);
+    });
+
+    testWidgets('one that failed can be skipped', (tester) async {
+      session.photoAnswers.addAll(const [ServerUnreachable()]);
+      await start(
+        tester,
+        photos: [photo],
+        size: const Size(320, 560),
+        scale: 2,
+      );
+      await fillCreate(tester);
+      await tapText(tester, add);
+      await tap(tester, orb());
+      expect(tester.takeException(), isNull);
+      await tapText(tester, 'Go on without a photo');
+      expect(find.text(failed), findsNothing);
     });
   });
 

@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:typed_data';
 
+import 'package:novrin_talk/core/profile_photo.dart';
 import 'package:novrin_talk/core/session.dart';
 import 'package:novrin_talk/core/store.dart';
 import 'package:novrin_talk/core/talk_client.dart';
@@ -52,6 +54,9 @@ class FakeSession implements TalkSession {
 
   /// The errors of the next calls to the server; null for one that works.
   final answers = <Object?>[];
+
+  /// The errors of the next calls to [setProfile]; null for one that works.
+  final photoAnswers = <Object?>[];
 
   Object? connectError;
   Object? logoutError;
@@ -111,6 +116,13 @@ class FakeSession implements TalkSession {
       _signIn('login $username $password');
 
   @override
+  Future<void> setProfile({String? displayName, Uint8List? avatar}) async {
+    calls.add('photo $avatar');
+    final error = photoAnswers.isEmpty ? null : photoAnswers.removeAt(0);
+    if (error != null) throw error;
+  }
+
+  @override
   Future<void> logout() async {
     calls.add('logout');
     if (logoutError case final error?) throw error;
@@ -120,4 +132,19 @@ class FakeSession implements TalkSession {
 
   @override
   Future<void> dispose() async => calls.add('dispose');
+}
+
+/// Each entry of [picks] is what comes of one time: a photo, null for none, or
+/// an error.
+class FakePhotoPicker implements PhotoPicker {
+  FakePhotoPicker(this.picks);
+
+  final List<Object?> picks;
+
+  @override
+  Future<Uint8List?> pick() async {
+    final pick = picks.removeAt(0);
+    if (pick is Exception) throw pick;
+    return pick as Uint8List?;
+  }
 }

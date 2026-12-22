@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../config.dart';
 import '../../../core/boot.dart';
+import '../../../core/profile_photo.dart';
 import '../../../core/session.dart';
 import '../../../core/store.dart';
 import '../../../core/talk_auth_error.dart';
@@ -60,12 +63,14 @@ class OnboardingController extends Notifier<OnboardingState> {
   @override
   OnboardingState build() => const OnboardingState();
 
+  /// The [photo] follows once the account is there: see [photoUploadProvider].
   Future<bool> createAccount({
     required String server,
     required String inviteCode,
     required String username,
     required String displayName,
     required String password,
+    Uint8List? photo,
   }) {
     final name = _normalised(username);
     return _send(
@@ -96,6 +101,9 @@ class OnboardingController extends Notifier<OnboardingState> {
           password: password,
           displayName: displayName.trim(),
         );
+        if (photo != null) {
+          unawaited(ref.read(photoUploadProvider.notifier).send(photo));
+        }
       },
     );
   }
@@ -160,6 +168,10 @@ class OnboardingController extends Notifier<OnboardingState> {
     }
     final session = ref.read(bootProvider.notifier).session;
     if (session == null) return false;
+    if (form != OnboardingForm.signInAgain) {
+      // One that failed belongs to an account that is no longer signed in.
+      ref.read(photoUploadProvider.notifier).skip();
+    }
     state = OnboardingState(sending: form);
     FormProblem? problem;
     try {

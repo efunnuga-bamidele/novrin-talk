@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'talk_client.dart';
 
 /// What starting up and signing in need of [TalkClient], so that both can be
@@ -16,6 +18,7 @@ abstract interface class TalkSession {
     required String displayName,
   });
   Future<void> login(String username, String password);
+  Future<void> setProfile({String? displayName, Uint8List? avatar});
   Future<void> logout();
   Future<void> dispose();
 }
@@ -77,6 +80,10 @@ class TalkClientSession implements TalkSession {
   @override
   Future<void> login(String username, String password) =>
       client.login(username, password);
+
+  @override
+  Future<void> setProfile({String? displayName, Uint8List? avatar}) =>
+      client.setProfile(displayName: displayName, avatar: avatar);
 
   @override
   Future<void> logout() => client.logout();
