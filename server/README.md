@@ -58,7 +58,7 @@ One address gets 10 sign-ins, then one a minute; an account takes 20 wrong passw
 Look first: `sudo server/install.sh --server-name NAME --dry-run` lists every file, port, restart and reload and changes
 nothing. Then run it without `--dry-run`.
 
-Before it changes anything it makes a backup in `/var/lib/novrin-talk/before-update/` and reads it to its end. If that
+It downloads the new images while everything still runs. Then, before it changes anything, it makes a backup in `/var/lib/novrin-talk/before-update/` and reads it to its end. If that
 fails, or there is no room for it, it stops and nothing is changed. It keeps the newest 3 of its own and deletes no other
 backup. Each takes as much space as the media.
 
@@ -70,7 +70,8 @@ the old version *and* the backup from before the update; what people sent, uploa
 2. `sudo talk-admin restore --overwrite /var/lib/novrin-talk/before-update/update-DATE-TIME.tar`
 3. Run the same `install.sh` once more.
 
-install.sh prints these steps with the file's name, also when an update fails. It refuses another major version of
+install.sh prints these steps with the file's name, also when an update fails. After an update that did not finish it names two
+backups with their dates: the one from before that update, for going back, and a newer one that only the new version may be able to use. It refuses another major version of
 PostgreSQL, which cannot open the old database: for that, back up, install on an empty machine and restore there.
 
 ## Backup, restore, move to another machine
@@ -103,7 +104,9 @@ and says so if it finds any.
 The file holds the server's keys: whoever has it can become this server. If Novrin Server's nightly backup
 exists, `install.sh` adds a fresh archive to it (`/var/lib/novrin-server/novrin-talk/talk.tar`), which
 takes as much disk space as the media again, and for as long as the new one is being written, twice as much. If less than
-that and 1 GiB is free, no new archive is made and the last one stays.
+that and 1 GiB is free, no new archive is made and the last one stays. If the archive fails, for that or any other reason, the other
+apps are still backed up and Novrin Server sends its alert, "novrin-talk-backup.service failed". The reason:
+`journalctl -u novrin-talk-backup`.
 
 To move: back up, run `install.sh` with the **same name** on the new machine, restore there, then change
 the router forwards. Turn the old one off first; two servers must not run under one name.

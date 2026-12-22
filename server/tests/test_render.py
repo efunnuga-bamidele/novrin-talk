@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from contextlib import redirect_stderr, redirect_stdout
@@ -653,6 +654,57 @@ class Install(unittest.TestCase):
         self.assertIn(f"before-update --keep {file}", self.calls.read_text())
         self.assertIn(f"--overwrite {file}\n", done.stdout)
 
+    def test_an_unfinished_update_names_both_backups(self):
+        self.lived_in()
+        works = (self.bin / "systemctl").read_text()
+        self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1 $2" = "restart novrin-talk-synapse.service" ] && exit 1')
+        self.assertNotEqual(self.install("--server-name", NAME).returncode, 0)
+        folder = self.root / "var/lib/novrin-talk/before-update"
+        old, new = folder / "update-20261222-010203.tar", folder / "update-20261224-040506.tar"
+        os.utime(old, (1_790_000_000,) * 2)
+        self.backup_does(f'echo tar >"{new}"; touch -d @1790200000 "{new}"; echo "{new}"')
+        dates = [time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) for t in (1_790_000_000, 1_790_200_000)]
+
+        def named(said):
+            self.assertIn(f"The backup from before this update, made {dates[0]}: {old}\n", said)
+            self.assertIn(f"A newer backup, made {dates[1]}", said)
+            self.assertIn(f": {new}\n", said)
+            self.assertIn(f"sudo talk-admin restore --overwrite {old}\n", said)
+        # Stopped again, and before anything was started: the earlier run may have started the new version all the same.
+        policy = (self.bin / "firewall-cmd").read_text()
+        (self.bin / "firewall-cmd").write_text(policy.replace('case "$*" in', 'case "$*" in *--check-config) exit 1;;', 1))
+        done = self.install("--server-name", NAME)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("messages are as they were", done.stderr)
+        named(done.stderr)
+        (self.bin / "firewall-cmd").write_text(policy)
+        (self.bin / "systemctl").write_text(works)
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        named(done.stdout)
+
+    def test_images_are_here_before_anything_stops(self):
+        self.lived_in()
+        self.own("991:991", "999:999")  # the services stop early for this
+        self.stub("podman", '[ "$1" != inspect ] || echo true; [ "$1 $2" != "image exists" ] || exit 1')
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        calls = self.calls.read_text()
+        pulls = [m.start() for m in re.finditer("podman pull ", calls)]
+        self.assertEqual(len(pulls), 4)
+        self.assertLess(max(pulls), re.search(self.CHANGES, calls).start())
+        self.assertLess(max(pulls), re.search("systemctl (stop|restart) novrin-talk", calls).start())
+
+        self.stub("podman", '[ "$1" != inspect ] || echo true; [ "$1 $2" != "image exists" ] || exit 1; '
+                  'case "$*" in pull*livekit*) echo "no network" >&2; exit 1;; esac')
+        self.calls.write_text("")
+        before = self.everything()
+        done = self.install("--server-name", NAME)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("nothing was changed", done.stderr)
+        self.assertEqual(self.everything(), before)
+        self.assertNotRegex(self.calls.read_text(), self.CHANGES)
+
     def test_another_major_postgresql_is_refused(self):
         self.lived_in("15")
         before = self.everything()
@@ -894,6 +946,58 @@ class Install(unittest.TestCase):
         self.assertIn("Firewall zone: novrin-home", done.stdout)
         self.assertNotIn("--add-port", self.calls.read_text())
 
+    def test_a_port_is_noted_before_it_is_opened(self):
+        script = (self.bin / "firewall-cmd").read_text()
+        (self.bin / "firewall-cmd").write_text(script.replace('case "$*" in', 'case "$*" in *--add-port=*) exit 1;;', 1))
+        self.assertNotEqual(self.install("--server-name", NAME).returncode, 0)
+        noted = self.root / "etc/novrin-talk/firewall-ports"
+        self.assertEqual(noted.read_text(), "novrin-home 8443/tcp\n")
+        (self.bin / "firewall-cmd").write_text(script)
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        self.assertEqual(noted.read_text(), "novrin-home 8443/tcp\n")  # once
+
+    def test_uninstall_without_firewalld_keeps_the_list_of_ports(self):
+        works = (self.bin / "firewall-cmd").read_text()
+        for args in (("--uninstall",), ("--uninstall", "--delete-data")):
+            with self.subTest(args):
+                self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+                self.stub("firewall-cmd", 'echo "FirewallD is not running" >&2; exit 252')
+                done = self.install(*args, answer=NAME + "\n")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("still open: 8443/tcp in zone novrin-home", done.stderr)
+                self.assertIn("install.sh --uninstall again", done.stderr)
+                noted = self.root / "etc/novrin-talk/firewall-ports"
+                self.assertEqual(noted.read_text(), "novrin-home 8443/tcp\n")
+                (self.bin / "firewall-cmd").write_text(works)
+                self.calls.write_text("")
+                done = self.install("--uninstall")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("--permanent --zone=novrin-home --remove-port=8443/tcp", self.calls.read_text())
+                self.assertFalse(noted.exists())
+        self.assertFalse(noted.parent.exists())
+
+    def test_a_failed_nightly_archive_reaches_the_alert(self):
+        """And does not stop the backup of the other apps, whose unit only wants this one."""
+        units = self.root / "etc/systemd/system"
+        for alert in (True, False):
+            with self.subTest(alert=alert):
+                self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1 $2" = "cat novrin-backup.service" ] && exit 0; '
+                          f'[ "$1 $2" = "cat novrin-server-alert@.service" ] && exit {int(not alert)}; '
+                          '[ "$2 $3" = "-q fail2ban.service" ] && exit 1')
+                for extra in (("--dry-run",), ()):
+                    done = self.install("--server-name", NAME, *extra)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual("nobody is told" in done.stdout + done.stderr, not alert)
+                unit = (units / "novrin-talk-backup.service").read_text()
+                self.assertIn("\nOnFailure=novrin-server-alert@%n.service\n", unit)
+                self.assertIn("\nExecStart=/usr/local/bin/talk-admin backup --replace /var/lib/novrin-server/novrin-talk/talk.tar\n", unit)
+                self.assertNotIn("=-", unit)  # a failure must count as one
+                dropin = (units / "novrin-backup.service.d/50-novrin-talk.conf").read_text()
+                self.assertEqual([l for l in dropin.splitlines() if not l.startswith("#")],
+                                 ["[Unit]", "Wants=novrin-talk-backup.service", "After=novrin-talk-backup.service"])
+        self.assertEqual(self.install("--uninstall").returncode, 0)
+        self.assertEqual([n for n in self.tree() if n.startswith("etc/systemd/system/")], [])
+
     def test_untrusted_zone_is_refused(self):
         before = self.tree()
         for home in ("public", "novrin-public", "drop", "block", "external", None):
@@ -924,6 +1028,21 @@ class Install(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertNotIn("etc/firewalld/policies/novrin-talk.xml", self.tree())
         self.assertNotIn("systemctl restart novrin-talk", self.calls.read_text())
+        # Units that are there start at the next boot, whatever this said.
+        self.assertEqual([n for n in self.tree() if "novrin-talk" in n], [])
+
+    def test_refused_policy_leaves_the_version_that_was_there(self):
+        self.lived_in()
+        for name in ("etc/containers/systemd/novrin-talk-synapse.container", "etc/novrin-talk/synapse/homeserver.yaml",
+                     "etc/firewalld/policies/novrin-talk.xml"):
+            with open(self.root / name, "a") as f:
+                f.write("<!-- the version before -->\n")
+        before = self.tree()
+        script = (self.bin / "firewall-cmd").read_text()
+        (self.bin / "firewall-cmd").write_text(script.replace('case "$*" in', 'case "$*" in *--check-config) exit 1;;', 1))
+        self.assertNotEqual(self.install("--server-name", NAME).returncode, 0)
+        after = {n: d for n, d in self.tree().items() if "/updating" not in n and "/before-update/" not in n}
+        self.assertEqual(after, before)
 
     def test_refused_site_is_rolled_back(self):
         refusals = {"validate": ("runuser", "exit 1"),

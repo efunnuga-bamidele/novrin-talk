@@ -53,6 +53,10 @@ for unit in livekit address; do
   mkdir -p /etc/systemd/system/novrin-talk-$unit.service.d
   printf '[Service]\nEnvironment=TALK_STUN=127.0.0.1:3478\n' >/etc/systemd/system/novrin-talk-$unit.service.d/test.conf
 done
+# Novrin Server's nightly backup and its alert: what matters here is which of them ran.
+printf '[Unit]\nOnFailure=novrin-server-alert@%%n.service\n[Service]\nType=oneshot\nExecStart=/bin/sh -c "echo done >>/run/nightly"\n' >/etc/systemd/system/novrin-backup.service
+printf '[Service]\nType=oneshot\nExecStart=/bin/sh -c "echo %%i >>/run/alerts"\n' >/etc/systemd/system/novrin-server-alert@.service
+mkdir -p /var/lib/novrin-server
 systemd-run -q --unit=other python3 -m http.server 9999
 """
 
@@ -126,12 +130,16 @@ def main():
             probe()
             sign_in_log()
             restores()
+            nightly()
             own_users()
             updates()
             controls()
             new_address()
             print(host("/root/server/install.sh --uninstall 2>&1").strip(), flush=True)
             check(host(FIREWALL) == before, "after the uninstall the running firewall is as it was before the install")
+            check(host("systemctl start novrin-backup; cat /run/nightly").split() == ["done"] * 3 and
+                  not host("ls -d /etc/systemd/system/novrin-*/*talk* /etc/systemd/system/novrin-talk-*.service", must=False),
+                  "and the nightly backup goes on without Talk")
             neighbour_unharmed()
             after_a_restart()
             print("PASS")
@@ -175,6 +183,21 @@ def restores():
     version(old)
     said = host("talk-admin restore --overwrite /root/newer.tar 2>&1", must=False)
     check("runs as before" in said and len(names()) == len(before) + 1 and up(), "a backup Synapse cannot start on: the old data is back", said[-600:])
+
+
+def nightly():
+    """The nightly backup makes a Talk archive first. When that fails the owner hears it, and the rest is still backed up."""
+    file = "/var/lib/novrin-server/novrin-talk/talk.tar"
+    alerts = lambda: host("sleep 1; cat /run/alerts", must=False).split()
+    host("systemctl start novrin-backup")
+    check(host(f"stat -c '%a %U' {file}").split() == ["600", "root"] and host("cat /run/nightly").split() == ["done"] and not alerts(),
+          "the nightly backup has a Talk archive, and no alert", alerts())
+    host(f"mount -t tmpfs -o size=1m none {os.path.dirname(file)}")
+    done = podman("exec", BOX, "systemctl", "start", "novrin-backup", must=False)
+    check(alerts() == ["novrin-talk-backup.service"], "no room for the archive: one alert, about Talk",
+          (alerts(), host("journalctl -u novrin-talk-backup -n 5", must=False)))
+    check(done.returncode == 0 and host("cat /run/nightly").split() == ["done"] * 2, "and the other apps are backed up all the same", done.stderr)
+    host(f"umount {os.path.dirname(file)}; tar -tf {file} >/dev/null; systemctl reset-failed novrin-talk-backup")
 
 
 def own_users():

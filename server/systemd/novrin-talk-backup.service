@@ -1,0 +1,13 @@
+# Wanted by Novrin Server's novrin-backup.service, which waits for it but goes on without it: a failure here does not
+# stop the backup of the other apps, and reaches the owner by the same alert. The last archive then stays.
+[Unit]
+Description=Novrin Talk: a fresh archive for the nightly backup
+After=novrin-talk-postgres.service
+OnFailure=novrin-server-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mkdir -p -m 0700 /var/lib/novrin-server/novrin-talk
+ExecStart=/usr/local/bin/talk-admin backup --replace /var/lib/novrin-server/novrin-talk/talk.tar
+Nice=10
+IOSchedulingClass=idle

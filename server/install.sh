@@ -7,8 +7,8 @@
 # NAME is the public DNS name. It becomes part of every account and can never be changed afterwards.
 # Safe to run again: secrets and data are kept, and the files are written again.
 # --zone: the firewalld zone that gets the ports, instead of the one your home network is in.
-# With data here, it first makes a backup in /var/lib/novrin-talk/before-update and reads it; if that fails, nothing
-# is changed. The newest 3 are kept. A new version can change the database for good: see "Update" in README.md.
+# It downloads the new images first, while everything still runs. With data here, it then makes a backup in /var/lib/novrin-talk/before-update and reads it; if either
+# fails, nothing is changed. The newest 3 are kept. A new version can change the database for good: see "Update" in README.md.
 # --dry-run prints every step and changes nothing. --uninstall keeps /var/lib/novrin-talk (messages,
 # media, secrets) and the archive for the nightly backup; --delete-data removes those too, after you type
 # the server name, and the users this script made. Copies in restic snapshots and elsewhere stay: it says how to remove them.
@@ -24,6 +24,7 @@ LOG=$CADDY_LOGS/novrin-talk/novrin-talk-login.log
 JAIL=$ROOT/etc/fail2ban/jail.d/novrin-talk.local
 FILTER=$ROOT/etc/fail2ban/filter.d/novrin-talk.conf
 BACKUP_DROPIN=$ROOT/etc/systemd/system/novrin-backup.service.d/50-novrin-talk.conf
+BACKUP_UNIT=$ROOT/etc/systemd/system/novrin-talk-backup.service
 NIGHTLY=$ROOT/var/lib/novrin-server/novrin-talk # talk.tar, for the nightly backup
 POLICY=$ROOT/etc/firewalld/policies/novrin-talk.xml
 ADMIN=$ROOT/usr/local/bin/talk-admin
@@ -227,10 +228,14 @@ plan_file() { # --dry-run: NEW TARGET [diff]
 
 image_of() { sed -n 's/^Image=//p' "$1" 2>/dev/null || true; }
 
+made() { date -r "$1" '+%F %H:%M' 2>/dev/null || echo "at an unknown time"; }
+
 rollback() { # what to do when an update went wrong
   cat <<TEXT
-The backup from before this update: $backup
-To go back:
+The backup from before this update, made $(made "$backup"): $backup
+${newer:+A newer backup, made $(made "$newer") when the update that had not finished was run again: $newer
+It also has what came in between, but the old version may not be able to use it. The steps below take the first one.
+}To go back:
  1. Get the version of this server folder that you used before${old_images:+. It has these images:
 $old_images
    }, and run its install.sh --server-name $name.
@@ -247,14 +252,15 @@ finish() { # on every exit
   rm -rf "$work"
   ((code)) && [[ -n $backup ]] || return 0
   echo >&2
-  if ((started)); then echo "The update did not finish. Fix the cause and run install.sh again, or go back." >&2; rollback >&2
+  # After an unfinished update nobody knows here whether that one started the new version.
+  if ((started)) || [[ -n $earlier ]]; then echo "The update did not finish. Fix the cause and run install.sh again, or go back." >&2; rollback >&2
   else echo "The update stopped before a new version ran, so the messages are as they were. Fix the cause and run install.sh again. A backup is in $backup" >&2; fi
 }
 
 # Before anything is changed. PostgreSQL must run for a backup; if it does not (after --uninstall, say), a container
 # of the version that is here, or of the new one with the same major version, runs just for this.
 backup_first() {
-  local image earlier='' i
+  local image i
   if [[ -f $UPDATING ]]; then
     earlier=$(<"$UPDATING")
     [[ -n $earlier || -f $STATE/secrets/admin_token ]] || return 0 # the first install never finished: nobody has an account
@@ -274,10 +280,14 @@ backup_first() {
     echo "    Backup, read to its end: $backup"
   elif [[ -n $earlier ]] && [[ -f $earlier ]]; then
     echo "    No new backup is possible, because the last update did not finish. The one from before it is used."
+    backup=$earlier
   else backup=''; die "the backup failed, so nothing was changed. The reason is above"; fi
   if [[ -n $helper ]]; then podman rm -f -i -t 60 novrin-talk-postgres >/dev/null; helper=''; fi
   # After an unfinished update, only the backup from before it fits the old version.
-  if [[ -n $earlier && -f $earlier ]]; then backup=$earlier; fi
+  if [[ -f $earlier ]]; then
+    [[ $backup == "$earlier" ]] || newer=$backup
+    backup=$earlier
+  fi
   echo "$backup" >"$UPDATING"
 }
 
@@ -297,7 +307,7 @@ if ((uninstall)); then
   # It would otherwise count as started for ever, and the next install would find no network.
   run systemctl stop novrin-talk-network.service || true
   for s in "${SERVICES[@]}"; do run rm -f "$UNITS/$s.container"; done
-  run rm -f "$UNITS/novrin-talk.network" "$BACKUP_DROPIN" "$ADMIN" "$ADDRESS" "$TIMER.service" "$TIMER.timer"
+  run rm -f "$UNITS/novrin-talk.network" "$BACKUP_DROPIN" "$BACKUP_UNIT" "$ADMIN" "$ADDRESS" "$TIMER.service" "$TIMER.timer"
   run systemctl daemon-reload
   run podman network rm -f novrin-talk || true
   if [[ -f $JAIL ]]; then
@@ -311,11 +321,13 @@ if ((uninstall)); then
     if ((dry)); then echo "    would take its rules out of the running firewall, without a reload"
     elif ! set_live_rules ''; then echo "    some rules about $subnet stay until this machine restarts; they affect nothing else" >&2; fi
   fi
+  left='' # the ports that could not be closed
   if [[ -f $CONF/firewall-ports ]]; then
     say "Firewall: close the ports this script opened"
     while read -r zone port; do
-      run firewall-cmd -q --permanent --zone="$zone" --remove-port="$port" || true
-      run firewall-cmd -q --zone="$zone" --remove-port="$port" || true
+      closed=1
+      for mode in --permanent ''; do run firewall-cmd -q ${mode:+"$mode"} --zone="$zone" --remove-port="$port" || closed=0; done
+      ((closed)) || left+="$zone $port"$'\n'
     done <"$CONF/firewall-ports"
   fi
   if ((delete)); then
@@ -336,9 +348,16 @@ NOT deleted, because this script cannot reach it all: older copies of the messag
  - every file made with "talk-admin backup", and wherever you copied one. Delete those yourself.
 TEXT
   else
-    run rm -f "$CONF/firewall-ports"
+    [[ -n $left ]] || run rm -f "$CONF/firewall-ports"
+    [[ ! -d $CONF || -f $CONF/server-name || -n $left ]] || run rmdir -- "$CONF" || true # only the list was left of it
     [[ ! -f $NIGHTLY/talk.tar ]] || echo "Kept: $NIGHTLY/talk.tar, the last archive for the nightly backup. It has the messages and keys."
     echo "Kept: $STATE and $CONF, and the users the data belongs to. Running install.sh --server-name ${installed:-NAME} brings everything back."
+  fi
+  if [[ -n $left ]]; then
+    install -d -m 0755 "$CONF"
+    printf %s "$left" >"$CONF/firewall-ports"
+    while read -r zone port; do echo "still open: $port in zone $zone. firewalld did not close it; is it running?" >&2; done <<<"${left%$'\n'}"
+    echo "The list is kept in $CONF/firewall-ports. When firewalld runs, run install.sh --uninstall again to close them." >&2
   fi
   echo "Remove the router's port forwards yourself."
   exit 0
@@ -354,7 +373,7 @@ firewall-cmd -q --state 2>/dev/null ||
   die "firewalld is not running. It keeps the Talk containers away from this machine's other services"
 find_zone
 check_users
-backup='' old_images='' helper='' started=0
+backup='' earlier='' newer='' old_images='' helper='' started=0
 work=$(mktemp -d)
 trap finish EXIT
 # Also checks the name. The secrets made here are thrown away, and the ids are not used: the users may not exist yet.
@@ -375,6 +394,14 @@ if [[ -f $STATE/postgres/PG_VERSION ]]; then
   has=$(<"$STATE/postgres/PG_VERSION") wants=${new_postgres#*postgres:} wants=${wants%%[.@-]*}
   [[ $has == "$wants" ]] || die "the database here is from PostgreSQL $has and this version brings PostgreSQL $wants, which cannot open it. Nothing was changed. Stay on the version you have. To move: talk-admin backup, install the new version on an empty machine under the same name, and restore there"
 fi
+say "Images: download what is missing, while everything still runs (about 600 MB the first time)"
+while read -r image; do
+  if ((dry && EUID)); then echo "    would download, unless root's Podman has it: $image"
+  elif podman image exists "$image"; then echo "    is here: $image"
+  elif ((dry)); then echo "    would download: $image"
+  else podman pull -q "$image" >/dev/null || die "$image could not be downloaded, so nothing was changed. Everything runs as before"; fi
+done < <(for s in "${SERVICES[@]}"; do image_of "$work/check/quadlets/$s.container"; done)
+
 if ((dry)) && [[ -f $STATE/postgres/PG_VERSION || (-n $installed && ! -x $STATE) ]]; then
   say "Backup, before anything else"
   echo "    would make a backup of accounts, messages, media and keys: $UPDATES/update-DATE-TIME.tar"
@@ -383,6 +410,26 @@ if ((dry)) && [[ -f $STATE/postgres/PG_VERSION || (-n $installed && ! -x $STATE)
 elif [[ -f $STATE/postgres/PG_VERSION ]]; then
   say "Backup, before anything else"
   backup_first
+fi
+
+# Before any file of the new version is written: units start at the next boot, whatever this script says. The file is for firewalld's next start; the running firewall gets the same rules now.
+say "Firewall: keep the containers away from this machine's other services (no reload, other apps are not touched)"
+if ((dry)); then 
+  plan_file "$work/check/novrin-talk-policy.xml" "$POLICY"
+  echo "    would have these rules in the running firewall, for the containers' network only:"
+  sed -n 's/^ *<rule/      <rule/p' "$work/check/novrin-talk-policy.xml"
+else
+  subnet=$(policy_subnet "$work/check/novrin-talk-policy.xml")
+  [[ ! -f $POLICY ]] || cp -p "$POLICY" "$work/old-policy.xml"
+  before=$(live_rules novrin-talk; live_rules allow-host-ipv6)
+  install -D -m 0644 "$work/check/novrin-talk-policy.xml" "$POLICY"
+  ! command -v restorecon >/dev/null || restorecon "$POLICY"
+  if ! firewall-cmd -q --check-config || ! rules=$(firewall-offline-cmd --policy=novrin-talk --list-rich-rules) ||
+    [[ -z $rules ]] || ! set_live_rules "$rules"; then
+    if [[ -f $work/old-policy.xml ]]; then cp -p "$work/old-policy.xml" "$POLICY"; else rm -f "$POLICY"; fi
+    set_live_rules "$before" || true
+    die "firewalld did not accept the policy for the containers, so the firewall is as it was, and nothing was started or changed"
+  fi
 fi
 
 say "Files and secrets (existing secrets are kept; new ones are mode 0600)"
@@ -443,31 +490,9 @@ else
   ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$CADDY_LOGS" "$ADMIN" "$ADDRESS" "$TIMER".*
 fi
 
-# Before the containers start. The file is for firewalld's next start; the running firewall gets the same rules now.
-say "Firewall: keep the containers away from this machine's other services (no reload, other apps are not touched)"
-if ((dry)); then 
-  plan_file "$work/check/novrin-talk-policy.xml" "$POLICY"
-  echo "    would have these rules in the running firewall, for the containers' network only:"
-  sed -n 's/^ *<rule/      <rule/p' "$work/check/novrin-talk-policy.xml"
-else
-  subnet=$(policy_subnet "$work/check/novrin-talk-policy.xml")
-  [[ ! -f $POLICY ]] || cp -p "$POLICY" "$work/old-policy.xml"
-  before=$(live_rules novrin-talk; live_rules allow-host-ipv6)
-  install -D -m 0644 "$work/check/novrin-talk-policy.xml" "$POLICY"
-  ! command -v restorecon >/dev/null || restorecon "$POLICY"
-  if ! firewall-cmd -q --check-config || ! rules=$(firewall-offline-cmd --policy=novrin-talk --list-rich-rules) ||
-    [[ -z $rules ]] || ! set_live_rules "$rules"; then
-    if [[ -f $work/old-policy.xml ]]; then cp -p "$work/old-policy.xml" "$POLICY"; else rm -f "$POLICY"; fi
-    set_live_rules "$before" || true
-    die "firewalld did not accept the policy for the containers, so the firewall is as it was and nothing was started"
-  fi
-fi
-
-say "Containers (the first start downloads about 600 MB)"
+say "Containers"
 run systemctl daemon-reload
 if ((dry)); then
-  echo "    would download the images that are missing:"
-  cat "$work"/check/quadlets/*.container | sed -n 's/^Image=/      /p'
   echo "    would give the data to ${USERS[*]}, with the services stopped, if it is not theirs"
 else
   if [[ $(stat -c %u:%g "$STATE/postgres") != "$db" || $(stat -c %u:%g "$STATE/synapse") != "$talk" ]]; then
@@ -491,14 +516,12 @@ else activate_site "$work/new/novrin-talk.caddyfile"; fi
 
 say "Firewall: ${PORTS[*]}"
 for port in "${PORTS[@]}"; do
-  missing=0
-  for mode in --permanent ''; do
-    ! port_open "$port" "$mode" || continue
-    missing=1
-    run firewall-cmd -q ${mode:+"$mode"} --zone="$zone" --add-port="$port"
-  done
-  if ((!missing)); then echo "    $port is already open in zone $zone"
-  elif ((!dry)); then echo "$zone $port" >>"$CONF/firewall-ports"; fi
+  missing=()
+  for mode in --permanent ''; do port_open "$port" "$mode" || missing+=("$mode"); done
+  if ((!${#missing[@]})); then echo "    $port is already open in zone $zone"; continue; fi
+  # Noted first, so that an uninstall closes it whatever happens here.
+  ((dry)) || grep -qsxF "$zone $port" "$CONF/firewall-ports" || echo "$zone $port" >>"$CONF/firewall-ports"
+  for mode in "${missing[@]}"; do run firewall-cmd -q ${mode:+"$mode"} --zone="$zone" --add-port="$port"; done
 done
 
 if systemctl is-active -q fail2ban.service; then
@@ -520,13 +543,21 @@ fi
 
 if systemctl cat novrin-backup.service >/dev/null 2>&1; then
   say "Nightly backup: put a Talk archive where the restic backup picks it up"
-  if ((dry)); then echo "    would write: $BACKUP_DROPIN and run systemctl daemon-reload"; else
+  printf '%s\n' '# Novrin Talk: a fresh archive before the nightly backup, by a unit of its own. Its failure does not stop the backup.' \
+    '[Unit]' 'Wants=novrin-talk-backup.service' 'After=novrin-talk-backup.service' >"$work/dropin"
+  if ((dry)); then
+    plan_file "$HERE/systemd/novrin-talk-backup.service" "$BACKUP_UNIT"
+    plan_file "$work/dropin" "$BACKUP_DROPIN"
+    echo "    would run systemctl daemon-reload"
+  else
     install -d -m 0755 "$(dirname "$BACKUP_DROPIN")"
-    printf '%s\n' '# Novrin Talk: a fresh archive before the nightly backup. A failure does not stop the backup.' \
-      '[Service]' 'ExecStartPre=-/usr/bin/mkdir -p -m 0700 /var/lib/novrin-server/novrin-talk' \
-      'ExecStartPre=-/usr/local/bin/talk-admin backup --replace /var/lib/novrin-server/novrin-talk/talk.tar' >"$BACKUP_DROPIN"
+    install -m 0644 "$HERE/systemd/novrin-talk-backup.service" "$BACKUP_UNIT" # first: the other one needs it
+    install -m 0644 "$work/dropin" "$BACKUP_DROPIN"
+    ! command -v restorecon >/dev/null || restorecon "$BACKUP_UNIT" "$BACKUP_DROPIN"
     systemctl daemon-reload
   fi
+  if systemctl cat novrin-server-alert@.service >/dev/null 2>&1; then echo "    If that archive fails, you get the same alert as for the nightly backup."
+  else echo "    There is no novrin-server-alert@.service on this machine, so nobody is told if that archive fails. Look yourself: systemctl status novrin-talk-backup" >&2; fi
 fi
 
 if [[ -n $backup ]]; then
