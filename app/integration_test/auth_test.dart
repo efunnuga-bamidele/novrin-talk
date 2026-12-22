@@ -10,7 +10,7 @@ import 'package:novrin_talk/core/store.dart';
 import 'package:novrin_talk/core/talk_client.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import 'support/talk_test.dart';
+import 'support/harness.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
