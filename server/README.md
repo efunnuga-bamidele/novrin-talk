@@ -89,6 +89,7 @@ Remove the router forwards yourself.
 ## How it is closed off
 
 - Only the paths in `templates/novrin-talk.caddyfile` answer; the rest is 404, `/_synapse/admin` included.
+- All four containers run as an ordinary user, without any capability and without a way to gain one.
 - Synapse, lk-jwt-service and LiveKit's API are published on 127.0.0.1 only. PostgreSQL is not published.
 - The containers' network has no way out. lk-jwt-service looks up any server name a caller gives it, and
   this keeps it from reaching the internet or the home network. On this machine, the firewalld policy

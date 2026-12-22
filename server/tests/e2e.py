@@ -80,6 +80,7 @@ class Stack:
         # As install.sh does; "podman unshare" is root as far as the containers' user ids go.
         run("podman", "unshare", "chown", "-R", "991:991", self.state / "synapse",
             *(self.state / "secrets" / n for n in ("synapse.yaml", "lkjwt.yaml", "livekit.keys")))
+        run("podman", "unshare", "chown", "999:999", self.state / "postgres")
         # A small quota, to see it work.
         config = self.conf / "synapse/homeserver.yaml"
         config.write_text(config.read_text().replace("max_size: 5G", "max_size: 20M"))

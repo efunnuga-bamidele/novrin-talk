@@ -5,6 +5,8 @@ Description=Novrin Talk: PostgreSQL
 [Container]
 ContainerName=@PREFIX@-postgres
 Image=docker.io/library/postgres:16.16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
+# The image's own postgres user. Started as root, the image would need capabilities to become that user.
+User=999:999
 Network=novrin-talk.network
 # The firewall policy names the IPv4 network; without IPv6 there is no link-local way around it.
 Sysctl=net.ipv6.conf.all.disable_ipv6=1
@@ -13,6 +15,7 @@ Volume=@STATE@/postgres:/var/lib/postgresql/data:Z
 EnvironmentFile=@SECRETS@/postgres.env
 Environment=POSTGRES_USER=synapse POSTGRES_DB=synapse "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C"
 Exec=postgres -c shared_buffers=64MB -c max_connections=30 -c work_mem=4MB -c maintenance_work_mem=32MB
+DropCapability=all
 NoNewPrivileges=true
 HealthCmd=pg_isready -q -h 127.0.0.1 -U synapse
 Notify=healthy

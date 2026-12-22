@@ -255,7 +255,8 @@ if ((dry)); then
 else
   install -d -m 0755 "$CONF" "$UNITS" "$(dirname "$ADMIN")" "$(dirname "$ADDRESS")" "$(dirname "$TIMER")"
   echo "$name" >"$CONF/server-name"
-  install -d -m 0700 "$STATE" "$STATE/secrets" "$STATE/postgres"
+  install -d -m 0700 "$STATE" "$STATE/secrets"
+  install -d -m 0700 -o 999 -g 999 "$STATE/postgres" # the postgres user in its image
   install -d -m 0700 -o "$UID_TALK" -g "$UID_TALK" "$STATE/synapse"
   python3 "$HERE/render.py" --server-name "$name" --secrets "$STATE/secrets" --out "$work/new"
   # The containers run as this user; the folder above stays root's.
