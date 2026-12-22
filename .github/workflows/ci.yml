@@ -68,3 +68,35 @@ jobs:
       - name: Stop the dev server
         if: always()
         run: server/dev/down.sh --wipe
+
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint
+        run: shellcheck server/install.sh
+
+      - name: Quick tests
+        run: python3 -m unittest server/tests/test_render.py
+
+      # The site as it is installed, with its real certificate settings (e2e.py uses a local CA).
+      - name: caddy validate
+        run: |
+          server/render.py --server-name talk.example.org --secrets "$RUNNER_TEMP/secrets" \
+            --out "$RUNNER_TEMP/out" --set CONF=/conf --set LOG=/tmp/login.log
+          mkdir "$RUNNER_TEMP/conf"
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=invalid \
+            -keyout "$RUNNER_TEMP/conf/refuse.key" -out "$RUNNER_TEMP/conf/refuse.crt"
+          image=$(sed -n 's/^CADDY_IMAGE = "\(.*\)"/\1/p' server/tests/e2e.py)
+          # Like Novrin Server's Caddyfile, which the site is imported into.
+          printf '{\n\tlocal_certs\n}\nimport /talk.caddyfile\n' >"$RUNNER_TEMP/Caddyfile"
+          podman run --rm -v "$RUNNER_TEMP/conf:/conf:ro" -v "$RUNNER_TEMP/Caddyfile:/Caddyfile:ro" \
+            -v "$RUNNER_TEMP/out/novrin-talk.caddyfile:/talk.caddyfile:ro" \
+            "$image" caddy validate --config /Caddyfile --adapter caddyfile
+
+      - name: End to end
+        run: server/tests/e2e.py

@@ -3,13 +3,6 @@
 # Caddy picks a site by the name the client sends, so a router forward to the shared port 443 would let
 # anyone ask for the home-only sites. The router forwards to @PUBLIC_PORT@ instead: that listener has
 # only the Talk site and a refusal for every other name.
-(novrin_talk_tls) {
-	tls {
-		protocols tls1.2 tls1.3
-		@ISSUER@
-	}
-}
-
 # Allowlist: anything not named here is 404 (/_synapse/admin, metrics and federation included).
 (novrin_talk_public) {
 	request_body {
@@ -62,7 +55,11 @@ https://@SERVER_NAME@:@PUBLIC_PORT@ {
 	bind 0.0.0.0 [::] {
 		protocols h1 h2
 	}
-	import novrin_talk_tls
+	# The certificate serves both Talk blocks. Caddy refuses a name whose issuer is set twice.
+	tls {
+		protocols tls1.2 tls1.3
+		@ISSUER@
+	}
 	import novrin_talk_public
 	handle {
 		respond 404
@@ -81,7 +78,6 @@ https://:@PUBLIC_PORT@ {
 # The same site on this machine's own HTTPS port, which the router must NOT forward: for devices at
 # home whose DNS gives the LAN address, and for lk-jwt-service, which alone may use the two extra paths.
 https://@SERVER_NAME@:443 {
-	import novrin_talk_tls
 	import novrin_talk_public
 	@novrin_talk_twirp {
 		remote_ip @SUBNET@.0/24
