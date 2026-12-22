@@ -127,6 +127,7 @@ def main():
             sign_in_log()
             restores()
             own_users()
+            updates()
             controls()
             new_address()
             print(host("/root/server/install.sh --uninstall 2>&1").strip(), flush=True)
@@ -199,7 +200,8 @@ systemctl daemon-reload; systemctl start novrin-talk-{postgres,synapse,livekit,l
     install()
     theirs("an update hands its files over")
     check(names() == people, "and it has its accounts")
-    host("systemctl stop novrin-talk-{lkjwt,synapse,postgres}; chown 999:999 /var/lib/novrin-talk/postgres{,/base}")
+    host("systemctl stop novrin-talk-{lkjwt,synapse,postgres}; chown 999:999 /var/lib/novrin-talk/postgres{,/base}; "
+         "cd /var/lib/novrin-talk; ls -d $PWD/before-update/update-* | tail -n 1 >updating")
     install()
     theirs("one that was interrupted is finished by the next run")
     check(names() == people, "and it has its accounts")
@@ -214,6 +216,26 @@ systemctl daemon-reload; systemctl start novrin-talk-{postgres,synapse,livekit,l
     host("talk-admin restore /root/move.tar")
     theirs("a restore there gives the files to its own users")
     check(names() == people, "and it has the accounts")
+
+
+def updates():
+    """The backup before an update: no update without it, and it brings the old data back."""
+    state = lambda: host("cd /; find etc var/lib/novrin-talk/{secrets,synapse,before-update*} usr/local -type f -exec md5sum {} + | grep -v homeserver.pid | sort; "
+                         "for s in postgres synapse livekit lkjwt; do systemctl show -p InvocationID --value novrin-talk-$s; done")
+    host("cd /var/lib/novrin-talk; mkdir -p before-update; mv before-update kept; touch before-update")
+    before = state()
+    done = podman("exec", BOX, "/root/server/install.sh", "--server-name", NAME, must=False)
+    check(done.returncode and "nothing was changed" in done.stderr and state() == before, "no backup: no update, and nothing is changed or restarted", done.stderr[-600:])
+    host("cd /var/lib/novrin-talk; rm before-update; mv kept before-update")
+    before = state()  # without the file that was in the way
+    plan = host(f"/root/server/install.sh --server-name {NAME} --dry-run 2>&1")
+    check(state() == before and "would make a backup" in plan, "a dry run changes and restarts nothing", plan[-600:])
+    file = re.search(r"restore --overwrite (\S+/before-update/\S+)", install()).group(1)
+    host("talk-admin create-admin after --generate")
+    host(f"talk-admin restore --overwrite {file}")
+    check("@after:" not in host("podman exec novrin-talk-postgres psql -U synapse -qAtc 'SELECT name FROM users'"), "the backup from before an update brings that state back")
+    host("/root/server/install.sh --uninstall")
+    check("Backup, read to its end" in install(), "after an uninstall, the kept data is backed up before a new install touches it")
 
 
 def sign_in_log():

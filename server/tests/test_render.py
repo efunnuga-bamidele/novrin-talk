@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -248,6 +249,41 @@ class Backup(unittest.TestCase):
                 with mock.patch.object(tarfile.TarFile, "addfile", addfile):
                     self.assertEqual(self.backup()[0], {"local_content/aa/one": b"photo"[:size].ljust(5, b"\0")})
 
+    def before_update(self, *, reader="exit 0", free=1 << 40, keep=None):
+        tool = self.dir / "podman"
+        tool.write_text(f"#!/bin/sh\ncat >/dev/null\n{reader}\n")
+        tool.chmod(0o755)
+        self.module.postgres = lambda *_, stdout: stdout.write(b"dump")
+        self.module.sql = lambda *_: "1000"
+        with mock.patch.dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}"), redirect_stdout(StringIO()) as said, \
+                mock.patch.object(self.module.shutil, "disk_usage", lambda _: mock.Mock(free=free)):
+            self.module.cmd_before_update(mock.Mock(keep=keep))
+        return Path(said.getvalue().strip())
+
+    def test_the_backup_before_an_update(self):
+        folder = self.dir / "state/before-update"
+        folder.mkdir()
+        old = [folder / f"update-2026010{n}-000000.tar" for n in range(1, 6)]
+        for path in (*old, folder / "mine.tar", folder / "update-holiday.tar"):
+            path.write_text("x")
+        for refused in ({"reader": "exit 1"}, {"free": 1 << 20}):
+            with self.subTest(refused), self.assertRaises(SystemExit):
+                self.before_update(**refused)
+            self.assertEqual(len(list(folder.iterdir())), 7)  # none lost, no broken one left
+        new = self.before_update(keep=old[0])
+        self.assertEqual({p.name for p in folder.iterdir()}, {p.name for p in (old[0], *old[3:], new)} | {"mine.tar", "update-holiday.tar"})
+        whole = new.read_bytes()
+        new.write_bytes(whole[:len(whole) // 2])
+        with mock.patch.dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}"), self.assertRaises((SystemExit, tarfile.TarError)):
+            self.module.check_archive(new)
+
+    def test_setup_waits_for_the_user_directory(self):
+        left = ["4", "1", "0"]
+        self.module.sql = lambda _, text: left.pop(0) if "background_updates" in text else "0"
+        with mock.patch.object(self.module.time, "sleep"):
+            self.module.cmd_setup(None)
+        self.assertEqual(left, [])
+
     def test_media_on_a_disk_of_its_own(self):
         with mock.patch("os.link", side_effect=OSError(errno.EXDEV, "")):
             self.assertEqual(self.backup()[0], {"local_content/aa/one": b"photo"})
@@ -287,6 +323,10 @@ class Install(unittest.TestCase):
         (self.root / "etc/caddy/Caddyfile.d").mkdir(parents=True)
         (self.root / "etc/caddy/Caddyfile").write_text("import Caddyfile.d/*.caddyfile\n")
         self.calls = Path(tmp.name) / "calls"
+        # The backup is made with the talk-admin beside install.sh, so that one gets a stand-in.
+        self.server = Path(tmp.name) / "server"
+        shutil.copytree(SERVER, self.server, ignore=shutil.ignore_patterns("dev", "tests"))
+        self.backup_does('mkdir -p "$TALK_STATE/before-update"; f=$TALK_STATE/before-update/update-20261222-010203.tar; echo tar >"$f"; echo "$f"')
         for tool in ("podman", "caddy", "systemctl", "runuser", "firewall-cmd", "fail2ban-client", "ss", "chown",
                      "restorecon"):
             self.stub(tool, "")
@@ -313,6 +353,75 @@ class Install(unittest.TestCase):
                   f'grep -q "^u novrin-talk-db " "$1" && echo novrin-talk-db:x:973:974: >>"{self.users}"')
         self.stub("userdel", f'sed -i "/^$1:/d" "{self.users}"')
         self.stub("stat", f'[ "$2" != %u:%g ] || exec cat "{self.owners}/${{3##*/}}"; exec /usr/bin/stat "$@"')
+
+    def backup_does(self, body):
+        (self.server / "bin/talk-admin").write_text(f'#!/bin/sh\necho "backup-tool $*" >>"{self.calls}"\n{body}\n')
+
+    def lived_in(self, version="16"):
+        """An install with a database, running."""
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        (self.root / "var/lib/novrin-talk/postgres/PG_VERSION").write_text(version + "\n")
+        self.stub("podman", '[ "$1" != inspect ] || echo true')
+        self.calls.write_text("")
+
+    def everything(self):
+        """Names, kinds, modes, times and contents, of folders too."""
+        found = {}
+        for path in (self.root, *self.root.rglob("*")):
+            seen = path.lstat()
+            found[path.relative_to(self.root).as_posix()] = (seen.st_mode, seen.st_mtime_ns, seen.st_ino,
+                                                             path.read_bytes() if path.is_file() else None)
+        return found
+
+    CHANGES = r"systemctl (start|stop|restart|reload|enable|daemon-reload)|(add|remove)-(port|rich-rule)|runuser|podman (run|stop|rm)|chown|userdel|sysusers|backup-tool"
+
+    def test_an_update_starts_with_a_backup(self):
+        self.lived_in()
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        calls = self.calls.read_text()
+        self.assertLess(calls.index("backup-tool before-update"), re.search(self.CHANGES.replace("|backup-tool", ""), calls).start())
+        file = self.root / "var/lib/novrin-talk/before-update/update-20261222-010203.tar"
+        self.assertIn(f"sudo talk-admin restore --overwrite {file}\n", done.stdout)
+        self.assertIn("lost on the server", done.stdout)
+        self.assertFalse((self.root / "var/lib/novrin-talk/updating").exists())
+
+    def test_an_update_stops_when_the_backup_fails(self):
+        self.lived_in()
+        for body in ("echo no room >&2; exit 1", "exit 0"):
+            with self.subTest(body):
+                self.backup_does(body)
+                before = self.everything()
+                self.calls.write_text("")
+                done = self.install("--server-name", NAME)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("nothing was changed", done.stderr)
+                self.assertEqual(self.everything(), before)
+                self.assertNotRegex(self.calls.read_text().replace("backup-tool", ""), self.CHANGES.replace("|backup-tool", ""))
+
+    def test_a_failed_update_says_how_to_go_back_and_can_be_finished(self):
+        self.lived_in()
+        self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1 $2" = "restart novrin-talk-synapse.service" ] && exit 1')
+        done = self.install("--server-name", NAME)
+        self.assertNotEqual(done.returncode, 0)
+        file = self.root / "var/lib/novrin-talk/before-update/update-20261222-010203.tar"
+        self.assertIn(f"sudo talk-admin restore --overwrite {file}\n", done.stderr)
+        self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1" = cat ] && exit 1; [ "$2 $3" = "-q fail2ban.service" ] && exit 1')
+        self.backup_does("exit 1")  # half an update may not be able to make one
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"before-update --keep {file}", self.calls.read_text())
+        self.assertIn(f"--overwrite {file}\n", done.stdout)
+
+    def test_another_major_postgresql_is_refused(self):
+        self.lived_in("15")
+        before = self.everything()
+        for extra in ((), ("--dry-run",)):
+            done = self.install("--server-name", NAME, *extra)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("from PostgreSQL 15 and this version brings PostgreSQL 16", done.stderr)
+            self.assertEqual(self.everything(), before)
+        self.assertNotRegex(self.calls.read_text(), self.CHANGES)
 
     def own(self, talk, db):
         (self.owners / "synapse").write_text(talk)
@@ -382,7 +491,7 @@ class Install(unittest.TestCase):
 
     def install(self, *args, answer=""):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TALK_ROOT=str(self.root))
-        return subprocess.run([SERVER / "install.sh", *args], capture_output=True, text=True, env=env, input=answer)
+        return subprocess.run([self.server / "install.sh", *args], capture_output=True, text=True, env=env, input=answer)
 
     def tree(self):
         return {p.relative_to(self.root).as_posix(): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
@@ -395,11 +504,34 @@ class Install(unittest.TestCase):
         self.assertNotEqual(self.install().returncode, 0)
 
     def test_dry_run_changes_nothing(self):
-        before = self.tree()
-        done = self.install("--server-name", NAME, "--dry-run")
+        for state in ("new", "installed"):
+            with self.subTest(state):
+                if state == "installed":
+                    self.lived_in()
+                    (self.root / self.SITE).write_text("an older site\n")
+                before, live = self.everything(), (self.live / "allow-host-ipv6").read_text()
+                self.calls.write_text("")
+                done = self.install("--server-name", NAME, "--dry-run")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.everything(), before)
+                self.assertEqual((self.live / "allow-host-ipv6").read_text(), live)
+                self.assertNotRegex(self.calls.read_text(), self.CHANGES)
+                self.assertEqual("would make a backup" in done.stdout, state == "installed")
+                self.assertEqual("-an older site" in done.stdout, state == "installed")
+
+    def test_dry_run_names_all_that_a_real_run_makes(self):
+        self.stub("systemctl", '[ "$1" = show ] && exit 0; exit 0')  # fail2ban runs, and there is a nightly backup
+        (self.root / "etc/fail2ban/jail.d").mkdir(parents=True)
+        (self.root / "etc/fail2ban/filter.d").mkdir()
+        before = set(self.everything())
+        said = self.install("--server-name", NAME, "--dry-run").stdout
+        done = self.install("--server-name", NAME)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.tree(), before)
-        self.assertNotRegex(self.calls.read_text(), r"systemctl (start|restart|reload|daemon-reload)|--add-port|runuser")
+        made = {n for n in set(self.everything()) - before if (self.root / n).is_file()}
+        self.assertEqual([n for n in made if f"{self.root}/{n}" not in said and n != "etc/novrin-talk/firewall-ports"], [])
+        for text in ("system user and group novrin-talk-db", "--add-port=8443/tcp", "reload Caddy, which also serves", "reload fail2ban, which also",
+                     "systemctl restart novrin-talk-synapse", "+++ "):
+            self.assertIn(text, said)
 
     def test_install_again_rename_and_uninstall(self):
         done = self.install("--server-name", NAME)

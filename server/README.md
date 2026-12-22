@@ -53,6 +53,26 @@ Everybody with an account can find everybody else by name. One person can invite
 One address gets 10 sign-ins, then one a minute; an account takes 20 wrong passwords, then six a minute. If fail2ban runs,
 10 refused sign-ins in 10 minutes ban an outside address for an hour.
 
+## Update
+
+Look first: `sudo server/install.sh --server-name NAME --dry-run` lists every file, port, restart and reload and changes
+nothing. Then run it without `--dry-run`.
+
+Before it changes anything it makes a backup in `/var/lib/novrin-talk/before-update/` and reads it to its end. If that
+fails, or there is no room for it, it stops and nothing is changed. It keeps the newest 3 of its own and deletes no other
+backup. Each takes as much space as the media.
+
+**Going back.** A new version changes the database, and an older Synapse cannot always run on it. So going back means
+the old version *and* the backup from before the update; what people sent, uploaded or changed since then is lost on the server.
+
+1. Get the version of this folder that you used before and run its `install.sh --server-name NAME`. If it stops
+   because Synapse does not start, go on.
+2. `sudo talk-admin restore --overwrite /var/lib/novrin-talk/before-update/update-DATE-TIME.tar`
+3. Run the same `install.sh` once more.
+
+install.sh prints these steps with the file's name, also when an update fails. It refuses another major version of
+PostgreSQL, which cannot open the old database: for that, back up, install on an empty machine and restore there.
+
 ## Backup, restore, move to another machine
 
 ```sh

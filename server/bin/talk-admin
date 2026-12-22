@@ -7,6 +7,7 @@
   talk-admin create-admin USER [--generate]
   talk-admin reset-password USER [--generate] [--keep-devices]
   talk-admin backup [--replace] FILE        accounts, messages, media and keys in one 0600 file
+  talk-admin check FILE                     can this backup be read to its end?
   talk-admin restore [--overwrite] FILE     into this server, which must have the same name; --overwrite
                                             first keeps what is here in /var/lib/novrin-talk/before-restore
 
@@ -129,6 +130,14 @@ def cmd_setup(_):
         # Its random password is not kept: only the token is used. Nobody finds a "support" account by searching.
         token = register_admin(SERVICE_USER, secrets.token_urlsafe(32), "support")["access_token"]
         private_file(SECRETS / "admin_token", token.encode() + b"\n")
+    # At its first start Synapse lists the accounts, empties the user directory, then fills it from the list. Who registers
+    # between the first two is in neither: nobody could ever find them. So nobody can register until that is done.
+    for _ in range(600):
+        if (sql("synapse", f"SELECT count(*) FROM users WHERE name <> '@{SERVICE_USER}:{server_name()}'") != "0" or
+                sql("synapse", "SELECT count(*) FROM background_updates WHERE update_name LIKE 'populate_user_directory%'") == "0"):
+            return
+        time.sleep(1)
+    die("Synapse has not finished setting up its user directory. Run install.sh again")
 
 
 def open_folder(name, parent=None):
@@ -408,12 +417,73 @@ def pack(target, pinned):
         dump.unlink(missing_ok=True)
 
 
+def cmd_check(args):
+    check_archive(args.file)
+    print(f"{args.file}: complete and readable")
+
+
 def cmd_backup(args):
     target = args.file.absolute()
     if target.exists() and not args.replace:
         die(f"{target} exists; add --replace to write over it")
     write_archive(target)
     print(f"{target}: keep it safe. It holds this server's keys, and whoever has it can become this server.")
+
+
+def check_archive(path):
+    """Read all of a backup, the way a restore would. Raises or dies if it cannot be used."""
+    needed = {"db.dump", *(f"secrets/{name}" for name in SECRET_FILES)}
+    with tarfile.open(path, mode="r:") as tar:
+        first = tar.next()
+        manifest = json.load(tar.extractfile(first)) if first and first.name == "manifest.json" else {}
+        if manifest.get("format") != 1 or manifest["server_name"] != server_name():
+            die(f"{path} is not a backup of this server")
+        for info in tar:
+            needed.discard(info.name)
+            if not info.isreg():
+                continue
+            file = tar.extractfile(info)
+            if info.name == "db.dump":  # pg_restore reads and unpacks every table, and writes it nowhere
+                reader = subprocess.Popen(["podman", "exec", "-i", f"{PREFIX}-postgres", "pg_restore", "-f", "/dev/null"], stdin=subprocess.PIPE)
+                try:
+                    with reader.stdin:
+                        shutil.copyfileobj(file, reader.stdin, 1 << 20)
+                except BrokenPipeError:
+                    pass
+                if reader.wait():
+                    die(f"PostgreSQL cannot read the database in {path}")
+            else:
+                while file.read(1 << 20):
+                    pass
+    if needed:
+        die(f"{path} is damaged: {', '.join(sorted(needed))} missing")
+
+
+UPDATE_COPIES = 3
+
+
+def cmd_before_update(args):
+    """Used by install.sh: a backup that was read once, or an error. Prints only its name on stdout."""
+    media = sum(p.lstat().st_size for p in (STATE / "synapse").rglob("*"))
+    # The dump is there twice for a moment. 1 GiB stays free for the new version and the running server.
+    need = media + 2 * int(sql("postgres", "SELECT pg_database_size('synapse')")) + (1 << 30)
+    free = shutil.disk_usage(STATE).free
+    if free < need:
+        die(f"not enough room for a backup: it needs up to {need >> 20} MiB in {STATE}, and {free >> 20} MiB are free")
+    folder = STATE / "before-update"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    target = folder / time.strftime("update-%Y%m%d-%H%M%S.tar")
+    try:
+        write_archive(target)
+        check_archive(target)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    # Only files this command made; whatever else somebody keeps here stays.
+    ours = sorted(p for p in folder.iterdir() if re.fullmatch(r"update-\d{8}-\d{6}\.tar", p.name) and p != args.keep)
+    for old in ours[:-UPDATE_COPIES]:
+        old.unlink()
+    print(target)
 
 
 def rename_database(old, new):
@@ -547,6 +617,8 @@ def main():
     p = sub.add_parser("own")
     p.add_argument("talk", metavar="UID:GID")
     p.add_argument("db", metavar="UID:GID")
+    sub.add_parser("before-update").add_argument("--keep", type=Path)
+    sub.add_parser("check").add_argument("file", type=Path)
     p = sub.add_parser("invite")
     p.add_argument("--uses", type=int, default=1)
     p.add_argument("--days", type=int, default=7)
