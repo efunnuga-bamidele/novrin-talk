@@ -16,6 +16,7 @@ dependencies:
   matrix: ^21.0.0
   path_provider: ^2.1.7
   sqflite_common_ffi: ^2.4.8
+  vodozemac: ^0.10.0
 
 dev_dependencies:
   flutter_test:

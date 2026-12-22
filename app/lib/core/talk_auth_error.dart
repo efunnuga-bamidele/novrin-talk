@@ -66,6 +66,25 @@ class ServerNotSecure extends TalkAuthError {
       );
 }
 
+/// An earlier attempt with this code did create the account, under another
+/// name than the one asked for now.
+class AlreadyRegistered extends TalkAuthError {
+  const AlreadyRegistered(this.username)
+    : super('Your account was already created, with the username $username.');
+
+  final String username;
+}
+
+/// The encryption library did not load. Without it the Matrix SDK would go on
+/// and send everything readable.
+class EncryptionUnavailable extends TalkAuthError {
+  const EncryptionUnavailable()
+    : super(
+        "Encryption doesn't work on this device, so Novrin Talk can't be "
+        'used here.',
+      );
+}
+
 /// A refusal without a class of its own.
 class AuthRefused extends TalkAuthError {
   const AuthRefused(this.code) : super('The server refused this ($code).');

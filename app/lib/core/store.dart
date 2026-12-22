@@ -53,6 +53,15 @@ class KeystoreUnavailable extends TalkStoreError {
       );
 }
 
+/// The store opened, but the signed-in session in it can't be used.
+class SessionUnreadable extends TalkStoreError {
+  const SessionUnreadable()
+    : super(
+        "Your account on this device can't be opened. Nothing was deleted. "
+        'Close Novrin Talk and try again.',
+      );
+}
+
 const _keyLength = 32;
 
 /// Where the 32-byte key of the encrypted store comes from.
