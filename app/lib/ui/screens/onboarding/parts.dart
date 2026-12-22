@@ -14,11 +14,17 @@ class StartPage extends StatelessWidget {
     required this.children,
     this.lead,
     this.onBack,
+    this.canGoBack = true,
   });
 
   final String title;
   final String? lead;
+
+  /// Null on a page with nothing before it.
   final VoidCallback? onBack;
+
+  /// Whether the button for [onBack] works right now.
+  final bool canGoBack;
   final List<Widget> children;
 
   static const double _wide = 900;
@@ -62,9 +68,13 @@ class StartPage extends StatelessWidget {
                                   if (onBack != null)
                                     Align(
                                       alignment: AlignmentDirectional.topStart,
-                                      child: BackButton(
-                                        onPressed: onBack,
+                                      child: IconButton(
+                                        tooltip: MaterialLocalizations.of(
+                                          context,
+                                        ).backButtonTooltip,
+                                        onPressed: canGoBack ? onBack : null,
                                         color: t.textSoft,
+                                        icon: const BackButtonIcon(),
                                       ),
                                     ),
                                   if (!wide) ...[
@@ -133,7 +143,8 @@ class _Poster extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             Text(
-              "A messenger for one family, running on that family's own server.",
+              'A messenger for family and friends, on a server run by someone you '
+              'know.',
               textAlign: TextAlign.center,
               style: text.bodyLarge!.copyWith(color: context.talk.textSoft),
             ),

@@ -25,9 +25,9 @@ abstract interface class SessionSource {
   /// Fails like [TalkClient.open].
   Future<TalkSession> open();
 
-  /// Deletes a store that can't be opened, and its key. Null when that can't be
-  /// done.
-  Future<void> Function()? get deleteStore;
+  /// Deletes a store that can't be opened, and its key. Fails like
+  /// [TalkClient.deleteStore].
+  Future<void> deleteStore();
 }
 
 class TalkClientSource implements SessionSource {
@@ -37,9 +37,8 @@ class TalkClientSource implements SessionSource {
   Future<TalkSession> open() async =>
       TalkClientSession(await TalkClient.open());
 
-  /// The core has no such call yet.
   @override
-  Future<void> Function()? get deleteStore => null;
+  Future<void> deleteStore() => TalkClient.deleteStore();
 }
 
 class TalkClientSession implements TalkSession {

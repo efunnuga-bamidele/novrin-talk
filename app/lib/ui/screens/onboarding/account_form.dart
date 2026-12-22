@@ -153,7 +153,7 @@ class _AccountFormState extends ConsumerState<AccountForm> {
           if (problem != null && problem.field == null)
             Padding(
               padding: const EdgeInsets.only(top: 12),
-              child: Notice(_words(context, problem)),
+              child: Notice(problem.message),
             ),
           if (busy)
             Padding(
@@ -173,16 +173,6 @@ class _AccountFormState extends ConsumerState<AccountForm> {
         ],
       ),
     );
-  }
-
-  static String _words(BuildContext context, FormProblem problem) {
-    final after = problem.tryAfter;
-    if (after == null) return problem.message;
-    final time = MaterialLocalizations.of(context).formatTimeOfDay(
-      TimeOfDay.fromDateTime(after),
-      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
-    );
-    return '${problem.message} You can try again after $time.';
   }
 
   Widget _field(
@@ -244,7 +234,7 @@ class _AccountFormState extends ConsumerState<AccountForm> {
       enableIMEPersonalizedLearning: !private,
       autofillHints: hints,
       inputFormatters: [
-        if (creating && field == OnboardingField.username)
+        if (field == OnboardingField.username)
           TextInputFormatter.withFunction(
             (_, value) => value.copyWith(text: value.text.toLowerCase()),
           ),

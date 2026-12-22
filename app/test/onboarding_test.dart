@@ -118,6 +118,7 @@ void main() {
       (const KeystoreUnavailable(), 'password store'),
       (const StoreNotEncrypted(), "can't encrypt messages"),
       (const EncryptionUnavailable(), "Encryption doesn't work"),
+      (const StorageUnavailable(), 'The disk may be full'),
       (Exception('disk'), 'free space'),
     ]) {
       testWidgets('${problem.runtimeType}: only trying again', (tester) async {
@@ -157,16 +158,78 @@ void main() {
       });
     }
 
-    testWidgets('starting afresh is not offered while the core cannot', (
+    const nothingDeleted = 'Nothing on this device was deleted.';
+    const mayBeDeleted = 'The messages on this device may already be deleted.';
+
+    testWidgets('a reset that stopped halfway is finished', (tester) async {
+      const problem = StoreKeyWrong();
+      const halfway = StoreNotDeleted();
+      final source = FakeSource(
+        session: session,
+        opens: const [problem, problem],
+        deletes: const [halfway, halfway],
+      );
+      await start(tester, source: source);
+      expect(find.text(nothingDeleted), findsOneWidget);
+      await tapText(tester, 'Try again');
+      await tapText(tester, 'Start afresh');
+      await tapText(tester, 'Delete and start afresh');
+      expect(find.text(halfway.message), findsOneWidget);
+      expect(find.text(nothingDeleted), findsNothing);
+      expect(find.text('Start afresh'), findsNothing);
+      await tapText(tester, 'Finish deleting');
+      expect(find.text(halfway.message), findsOneWidget);
+      expect(source.opened, 2);
+      await tapText(tester, 'Finish deleting');
+      expect(source.storesDeleted, 3);
+      expect(find.text('Join with an invite code'), findsOneWidget);
+    });
+
+    testWidgets('a reset that did not begin says nothing was deleted', (
       tester,
     ) async {
-      const problem = StoreKeyMissing();
-      await start(
-        tester,
-        source: FakeSource(opens: const [problem, problem], canDelete: false),
+      const problem = StoreKeyWrong();
+      final source = FakeSource(
+        opens: const [problem, problem],
+        deletes: const [KeystoreUnavailable()],
       );
+      await start(tester, source: source);
       await tapText(tester, 'Try again');
-      expect(find.text('Start afresh'), findsNothing);
+      await tapText(tester, 'Start afresh');
+      await tapText(tester, 'Delete and start afresh');
+      expect(find.text(const KeystoreUnavailable().message), findsOneWidget);
+      expect(find.text(nothingDeleted), findsOneWidget);
+    });
+
+    testWidgets('after a reset it is not said that nothing was deleted', (
+      tester,
+    ) async {
+      const problem = StoreKeyWrong();
+      const full = StorageUnavailable();
+      final source = FakeSource(opens: const [problem, problem, full, full]);
+      await start(tester, source: source);
+      await tapText(tester, 'Try again');
+      await tapText(tester, 'Start afresh');
+      await tapText(tester, 'Delete and start afresh');
+      for (var i = 0; i < 2; i++) {
+        expect(find.textContaining("can't use its storage"), findsOneWidget);
+        expect(find.textContaining('Nothing'), findsNothing);
+        expect(find.text(mayBeDeleted), findsOneWidget);
+        await tapText(tester, 'Try again');
+      }
+      expect(find.text('Join with an invite code'), findsOneWidget);
+    });
+
+    testWidgets('nor after a sign-out that failed', (tester) async {
+      session
+        ..stored = SessionState.signedIn
+        ..logoutError = const SessionUnreadable();
+      await start(tester);
+      await tapText(tester, 'Sign out');
+      await tapText(tester, 'Sign out and delete');
+      expect(find.textContaining("can't be opened"), findsOneWidget);
+      expect(find.textContaining('Nothing'), findsNothing);
+      expect(find.text(mayBeDeleted), findsOneWidget);
     });
 
     testWidgets('SessionUnreadable: logs out before restoring', (tester) async {
@@ -215,6 +278,16 @@ void main() {
       await tap(tester, orb());
       expect(session.calls.last, 'login @ada:$server secret');
       expect(find.byType(TalkShell), findsOneWidget);
+    });
+
+    testWidgets('shows what is wrong with a field it does not have', (
+      tester,
+    ) async {
+      await reject(tester);
+      session.answers.add(const OtherServer('other.example.org'));
+      await tester.enterText(field('Password'), 'secret');
+      await tap(tester, orb());
+      expect(find.textContaining('belongs to other.example.org'), findsOne);
     });
 
     testWidgets('signing out fully asks first', (tester) async {
@@ -285,12 +358,55 @@ void main() {
       expect(find.byType(TalkShell), findsOneWidget);
     });
 
-    testWidgets('too many attempts says when to try again', (tester) async {
-      session.answers.add(const TooManyAttempts());
+    for (final (wait, words) in const [
+      (null, 'a few minutes'),
+      (Duration.zero, 'a minute'),
+      (Duration(seconds: 60), 'a minute'),
+      (Duration(milliseconds: 60001), '2 minutes'),
+      (Duration(minutes: 11), '15 minutes'),
+      (Duration(minutes: 56), 'an hour'),
+      (Duration(hours: 1), 'an hour'),
+    ]) {
+      testWidgets('too many attempts, $wait: wait $words', (tester) async {
+        session.answers.add(TooManyAttempts(retryAfter: wait));
+        await start(tester);
+        await fillCreate(tester);
+        await tap(tester, orb());
+        expect(
+          find.text('Too many attempts. Wait $words and try again.'),
+          findsOneWidget,
+        );
+      });
+    }
+
+    testWidgets('an unknown error is not shown', (tester) async {
+      session.answers.add(Exception('secret'));
       await start(tester);
       await fillCreate(tester);
       await tap(tester, orb());
-      expect(find.textContaining('try again after 6:47'), findsOneWidget);
+      expect(find.textContaining('Something went wrong'), findsOneWidget);
+      expect(find.textContaining('secret', findRichText: true), findsNothing);
+      expectAllKept(tester);
+    });
+
+    testWidgets('there is no way back while it is being sent', (tester) async {
+      session
+        ..gate = Completer()
+        ..answers.add(const InviteInvalid());
+      await start(tester);
+      await fillCreate(tester);
+      await tester.ensureVisible(orb());
+      await tester.pumpAndSettle();
+      await tester.tap(orb());
+      await tester.pumpAndSettle();
+      await tester.binding.handlePopRoute();
+      await tap(tester, find.byTooltip('Back'));
+      expect(find.text('Creating your account'), findsOneWidget);
+      session.gate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text(const InviteInvalid().message), findsOneWidget);
+      await tap(tester, find.byTooltip('Back'));
+      expect(find.text('Join with an invite code'), findsOneWidget);
     });
 
     testWidgets('goes on with the name of the existing account', (
@@ -397,6 +513,23 @@ void main() {
     });
   });
 
+  testWidgets('usernames are sent in small letters, without spaces', (
+    tester,
+  ) async {
+    session.answers.add(const InviteInvalid());
+    await start(tester);
+    await fillCreate(tester);
+    await tester.enterText(field('Username'), ' ADA ');
+    await tap(tester, orb());
+    expect(session.calls.last, registered);
+    await tap(tester, find.byTooltip('Back'));
+    await tapText(tester, 'I already have an account');
+    await tester.enterText(field('Username'), ' Ada ');
+    await tester.enterText(field('Password'), 'Secret');
+    await tap(tester, orb());
+    expect(session.calls.last, 'login ada Secret');
+  });
+
   group('the server address', () {
     testWidgets('is hidden when the build has one, until asked for', (
       tester,
@@ -431,6 +564,10 @@ void main() {
       await tap(tester, orb());
       expect(field('Server address'), findsOneWidget);
       expect(find.text(const ServerNotSecure().message), findsOneWidget);
+
+      session.connectError = const OtherServer('other.example.org');
+      await tap(tester, orb());
+      expect(find.textContaining('belongs to other.example.org'), findsOne);
     });
   });
 

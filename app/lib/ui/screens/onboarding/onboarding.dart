@@ -50,11 +50,16 @@ class _OnboardingState extends ConsumerState<Onboarding> {
 
   void _go(_Step step) => setState(() => _step = step);
 
+  /// Not while a form is being sent: what comes of it is only shown there.
+  void _back() {
+    if (ref.read(onboardingProvider).sending == null) _go(_Step.welcome);
+  }
+
   @override
   Widget build(BuildContext context) => PopScope<Object?>(
     canPop: _step == _Step.welcome,
     onPopInvokedWithResult: (didPop, _) {
-      if (!didPop) _go(_Step.welcome);
+      if (!didPop) _back();
     },
     child: KeyedSubtree(key: ValueKey(_step), child: _page()),
   );
@@ -63,13 +68,13 @@ class _OnboardingState extends ConsumerState<Onboarding> {
     final controller = ref.read(onboardingProvider.notifier);
     final hiddenServer = _serverShown ? null : _offered;
     void showServer() => setState(() => _serverShown = true);
-    void back() => _go(_Step.welcome);
+    final canGoBack = ref.watch(onboardingProvider).sending == null;
 
     switch (_step) {
       case _Step.welcome:
         return StartPage(
           title: 'Novrin Talk',
-          lead: "Your family's chats, on your family's own server.",
+          lead: 'For family and friends, on a server run by someone you know.',
           children: [
             const GlassCard(
               padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -109,12 +114,13 @@ class _OnboardingState extends ConsumerState<Onboarding> {
         );
       case _Step.create:
         return StartPage(
-          title: 'Join your family',
+          title: 'Join your family and friends',
           lead: _offered.isEmpty
-              ? "The person who runs your family's server can give you the "
-                    'address and a code.'
-              : "The person who runs your family's server can give you a code.",
-          onBack: back,
+              ? 'The person who runs the server can give you its address and '
+                    'a code.'
+              : 'The person who runs the server can give you a code.',
+          onBack: _back,
+          canGoBack: canGoBack,
           children: [
             AccountForm(
               form: OnboardingForm.create,
@@ -148,7 +154,8 @@ class _OnboardingState extends ConsumerState<Onboarding> {
         return StartPage(
           title: 'Welcome back',
           lead: 'Sign in with the username and password you chose.',
-          onBack: back,
+          onBack: _back,
+          canGoBack: canGoBack,
           children: [
             AccountForm(
               form: OnboardingForm.signIn,

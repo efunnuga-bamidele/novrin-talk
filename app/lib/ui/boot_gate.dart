@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../core/boot.dart';
+import '../core/store.dart';
 import 'screens/home/home_placeholder.dart';
 import 'screens/onboarding/onboarding.dart';
 import 'screens/onboarding/parts.dart';
@@ -80,13 +81,25 @@ class _BlockedPage extends ConsumerWidget {
       title: "Novrin Talk can't start",
       children: [
         Notice(blocked.message),
-        const SizedBox(height: 10),
-        const Fact(
-          Icons.inventory_2_outlined,
-          'Nothing on this device was deleted.',
-        ),
+        // This problem's own message says what was deleted.
+        if (blocked.problem is! StoreNotDeleted) ...[
+          const SizedBox(height: 10),
+          Fact(
+            Icons.inventory_2_outlined,
+            blocked.mayHaveDeleted
+                ? 'The messages on this device may already be deleted.'
+                : 'Nothing on this device was deleted.',
+          ),
+        ],
         const SizedBox(height: 16),
-        FilledButton(onPressed: boot.tryAgain, child: const Text('Try again')),
+        FilledButton(
+          onPressed: boot.tryAgain,
+          child: Text(
+            blocked.problem is StoreNotDeleted
+                ? 'Finish deleting'
+                : 'Try again',
+          ),
+        ),
         if (blocked.canStartAfresh) ...[
           const SizedBox(height: 22),
           Text(

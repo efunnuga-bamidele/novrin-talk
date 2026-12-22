@@ -10,14 +10,18 @@ class FakeSource implements SessionSource {
   FakeSource({
     FakeSession? session,
     this.opens = const [],
-    this.canDelete = true,
+    this.deletes = const [],
   }) : session = session ?? FakeSession();
 
   final FakeSession session;
   final List<Object?> opens;
-  final bool canDelete;
+
+  /// Like [opens], for deleting the store.
+  final List<Object?> deletes;
 
   var opened = 0;
+
+  /// How often the store was asked to be deleted.
   var storesDeleted = 0;
 
   @override
@@ -28,8 +32,10 @@ class FakeSource implements SessionSource {
   }
 
   @override
-  Future<void> Function()? get deleteStore =>
-      canDelete ? () async => storesDeleted++ : null;
+  Future<void> deleteStore() async {
+    final error = deletes.elementAtOrNull(storesDeleted++);
+    if (error != null) throw error;
+  }
 }
 
 class FakeSession implements TalkSession {
@@ -48,6 +54,7 @@ class FakeSession implements TalkSession {
   final answers = <Object?>[];
 
   Object? connectError;
+  Object? logoutError;
 
   /// Holds up the calls to the server.
   Completer<void>? gate;
@@ -106,6 +113,7 @@ class FakeSession implements TalkSession {
   @override
   Future<void> logout() async {
     calls.add('logout');
+    if (logoutError case final error?) throw error;
     stored = SessionState.signedOut;
     become(SessionState.signedOut);
   }

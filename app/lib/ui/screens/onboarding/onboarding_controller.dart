@@ -13,8 +13,6 @@ final offeredServerProvider = Provider<String>(
   (ref) => kDefaultServer == 'talk.example.org' ? '' : kDefaultServer,
 );
 
-final clockProvider = Provider<DateTime Function()>((ref) => DateTime.now);
-
 final onboardingProvider =
     NotifierProvider<OnboardingController, OnboardingState>(
       OnboardingController.new,
@@ -41,7 +39,6 @@ class FormProblem {
     this.form,
     this.message, {
     this.field,
-    this.tryAfter,
     this.existingUsername,
   });
 
@@ -51,19 +48,12 @@ class FormProblem {
   /// What to change; null when it is not about one field.
   final OnboardingField? field;
 
-  /// When the server is likely to listen again.
-  final DateTime? tryAfter;
-
   /// The name an earlier attempt already created the account with.
   final String? existingUsername;
 }
 
 class OnboardingController extends Notifier<OnboardingState> {
   static const minPassword = 8;
-
-  /// The "few minutes" of [TooManyAttempts], which does not carry the time the
-  /// server asked for.
-  static const _tooManyWait = Duration(minutes: 5);
 
   static final _username = RegExp(r'^[a-z0-9._=\-/+]+$');
 
@@ -76,55 +66,59 @@ class OnboardingController extends Notifier<OnboardingState> {
     required String username,
     required String displayName,
     required String password,
-  }) => _send(
-    OnboardingForm.create,
-    {
-      OnboardingField.server: _serverMissing(server),
-      OnboardingField.inviteCode: inviteCode.trim().isEmpty
-          ? 'Type the invite code you were given.'
-          : null,
-      OnboardingField.username: username.trim().isEmpty
-          ? 'Choose a username.'
-          : _username.hasMatch(username.trim())
-          ? null
-          : const UsernameInvalid().message,
-      OnboardingField.displayName: displayName.trim().isEmpty
-          ? 'Type the name your family will see.'
-          : null,
-      OnboardingField.password: password.length < minPassword
-          ? 'Use at least $minPassword characters.'
-          : null,
-    },
-    (session) async {
-      await session.connect(server);
-      // After a lost connection the same code continues the same registration.
-      await session.register(
-        inviteCode: inviteCode,
-        username: username.trim(),
-        password: password,
-        displayName: displayName.trim(),
-      );
-    },
-  );
+  }) {
+    final name = _normalised(username);
+    return _send(
+      OnboardingForm.create,
+      {
+        OnboardingField.server: _serverMissing(server),
+        OnboardingField.inviteCode: inviteCode.trim().isEmpty
+            ? 'Type the invite code you were given.'
+            : null,
+        OnboardingField.username: name.isEmpty
+            ? 'Choose a username.'
+            : _username.hasMatch(name)
+            ? null
+            : const UsernameInvalid().message,
+        OnboardingField.displayName: displayName.trim().isEmpty
+            ? 'Type the name others will see.'
+            : null,
+        OnboardingField.password: password.length < minPassword
+            ? 'Use at least $minPassword characters.'
+            : null,
+      },
+      (session) async {
+        await session.connect(server);
+        // After a lost connection the same code continues the same registration.
+        await session.register(
+          inviteCode: inviteCode,
+          username: name,
+          password: password,
+          displayName: displayName.trim(),
+        );
+      },
+    );
+  }
 
   Future<bool> signIn({
     required String server,
     required String username,
     required String password,
-  }) => _send(
-    OnboardingForm.signIn,
-    {
-      OnboardingField.server: _serverMissing(server),
-      OnboardingField.username: username.trim().isEmpty
-          ? 'Type your username.'
-          : null,
-      OnboardingField.password: _passwordMissing(password),
-    },
-    (session) async {
-      await session.connect(server);
-      await session.login(username.trim(), password);
-    },
-  );
+  }) {
+    final name = _normalised(username);
+    return _send(
+      OnboardingForm.signIn,
+      {
+        OnboardingField.server: _serverMissing(server),
+        OnboardingField.username: name.isEmpty ? 'Type your username.' : null,
+        OnboardingField.password: _passwordMissing(password),
+      },
+      (session) async {
+        await session.connect(server);
+        await session.login(name, password);
+      },
+    );
+  }
 
   /// Continues as [userId] after the server ended the session.
   Future<bool> signInAgain({
@@ -141,9 +135,11 @@ class OnboardingController extends Notifier<OnboardingState> {
     }
   }
 
-  static String? _serverMissing(String server) => server.trim().isEmpty
-      ? "Type the address of your family's server."
-      : null;
+  /// The server only has small letters, and a keyboard may add a space.
+  static String _normalised(String username) => username.trim().toLowerCase();
+
+  static String? _serverMissing(String server) =>
+      server.trim().isEmpty ? 'Type the address of the server.' : null;
 
   static String? _passwordMissing(String password) =>
       password.isEmpty ? 'Type your password.' : null;
@@ -176,8 +172,16 @@ class OnboardingController extends Notifier<OnboardingState> {
   }
 
   FormProblem _problem(OnboardingForm form, Object error) {
-    FormProblem at(OnboardingField field, String message) =>
-        FormProblem(form, message, field: field);
+    // Under a field that the form does not have, nobody would see it.
+    FormProblem at(OnboardingField field, String message) => FormProblem(
+      form,
+      message,
+      field:
+          form == OnboardingForm.signInAgain &&
+              field != OnboardingField.password
+          ? null
+          : field,
+    );
     return switch (error) {
       InviteInvalid(:final message) => at(OnboardingField.inviteCode, message),
       AlreadyRegistered(:final message, :final username) => FormProblem(
@@ -189,12 +193,12 @@ class OnboardingController extends Notifier<OnboardingState> {
       UsernameTaken(:final message) ||
       UsernameInvalid(:final message) => at(OnboardingField.username, message),
       WrongPassword(:final message) => at(OnboardingField.password, message),
+      OtherServer(:final message) ||
       ServerAddressInvalid(:final message) ||
       ServerNotSecure(:final message) => at(OnboardingField.server, message),
-      TooManyAttempts() => FormProblem(
+      TooManyAttempts(:final retryAfter) => FormProblem(
         form,
-        'Too many attempts.',
-        tryAfter: ref.read(clockProvider)().add(_tooManyWait),
+        'Too many attempts. Wait ${_wait(retryAfter)} and try again.',
       ),
       ServerUnreachable(:final message) when form == OnboardingForm.create =>
         FormProblem(
@@ -205,6 +209,19 @@ class OnboardingController extends Notifier<OnboardingState> {
       TalkAuthError(:final message) ||
       TalkStoreError(:final message) => FormProblem(form, message),
       _ => FormProblem(form, 'Something went wrong on this device. Try again.'),
+    };
+  }
+
+  /// Rounded up, so that nobody is told to try again too early.
+  static String _wait(Duration? time) {
+    if (time == null) return 'a few minutes';
+    final minutes = (time.inMilliseconds / Duration.millisecondsPerMinute)
+        .ceil();
+    return switch (minutes) {
+      <= 1 => 'a minute',
+      <= 10 => '$minutes minutes',
+      <= 55 => '${(minutes / 5).ceil() * 5} minutes',
+      _ => 'an hour',
     };
   }
 }

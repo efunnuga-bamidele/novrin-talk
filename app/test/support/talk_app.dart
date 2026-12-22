@@ -20,7 +20,6 @@ Future<ProviderScope> talkApp({
       sharedPreferencesProvider.overrideWithValue(prefs),
       sessionSourceProvider.overrideWithValue(source ?? FakeSource()),
       offeredServerProvider.overrideWithValue(offeredServer),
-      clockProvider.overrideWithValue(() => DateTime(2026, 1, 1, 18, 42)),
     ],
     child: const TalkApp(),
   );
