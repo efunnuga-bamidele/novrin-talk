@@ -168,7 +168,9 @@ void main() {
     });
 
     test('depends on the order of the letters', () {
-      final slots = {for (final id in ['abe', 'aeb', 'bae', 'bea']) slot(id)};
+      final slots = {
+        for (final id in ['abe', 'aeb', 'bae', 'bea']) slot(id),
+      };
       expect(slots, {5, 3, 2});
     });
   });
