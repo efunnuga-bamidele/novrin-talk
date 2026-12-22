@@ -29,18 +29,18 @@ s = s.replace('@SUBNET@.1",', '@SUBNET@.1\\nEnvironment=LIVEKIT_INSECURE_SKIP_VE
 open(p, "w").write(s)
 PY
 ip link add lan0 type dummy; ip addr add 192.0.2.10/24 dev lan0; ip link set lan0 up
-# Like Novrin's own: a home site that hangs up on outside addresses.
+# Like Novrin's own: a default name, abort first, and a home site that hangs up on outside addresses.
 cat >/etc/caddy/Caddyfile <<'CADDY'
 {
 	local_certs
 	skip_install_trust
+	default_sni home.local
+	order abort first
 }
 import Caddyfile.d/*.caddyfile
 home.local {
 	@outside not remote_ip private_ranges
-	handle @outside {
-		abort
-	}
+	abort @outside
 	respond "HOME ONLY"
 }
 CADDY
@@ -306,6 +306,12 @@ def outside():
     check(get("127.0.0.1", 443, NAME).endswith("200"), "at home, Talk answers on 443", get("127.0.0.1", 443, NAME))
     check(get(LAN, 443, NAME) == "000", "on 443 it hangs up on everybody outside", get(LAN, 443, NAME))
     check(get(LAN, 8443, NAME).endswith("200"), "and answers them on 8443", get(LAN, 8443, NAME))
+    for port in (8443, 8009):
+        for name in ("", "home.local", "other.example.net"):
+            shown = host(f"openssl s_client -connect {LAN}:{port} {'-servername ' + name if name else '-noservername'} </dev/null 2>/dev/null "
+                         "| openssl x509 -noout -subject -issuer -ext subjectAltName", must=False)
+            check("invalid" in shown and NAME not in shown and "home.local" not in shown and get(LAN, port, name) == "000",
+                  f"{port} with {name or 'no name'}: a certificate that says nothing, and no answer", (shown, get(LAN, port, name)))
     check(get("127.0.0.1", 443, "home.local", "/") == "HOME ONLY200", "the home site still works", get("127.0.0.1", 443, "home.local", "/"))
 
     rules = lambda: set(host("firewall-cmd --list-all-zones; firewall-cmd --list-all-policies").splitlines())
