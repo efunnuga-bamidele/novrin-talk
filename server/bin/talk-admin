@@ -13,6 +13,7 @@
 Passwords are asked for, or made and shown once with --generate; never given on the command line.
 """
 import argparse
+import errno
 import getpass
 import hashlib
 import hmac
@@ -272,7 +273,12 @@ def swap(work, undo):
     for path in (work / "media_store", *(work / "media_store").rglob("*")):
         os.chown(path, owner.st_uid, owner.st_gid, follow_symlinks=False)
         if label:  # Podman looks at the folder only, and trusts that what is in it has the same label
-            os.setxattr(path, "security.selinux", label, follow_symlinks=False)
+            try:
+                os.setxattr(path, "security.selinux", label, follow_symlinks=False)
+            except OSError as error:
+                if error.errno != errno.ENOTSUP:  # a label from before, on a system without SELinux now
+                    raise
+                label = None
     database("synapse", "synapse_before")
     database("synapse_restore", "synapse")
     for name in SECRET_FILES:  # postgres.env stays this machine's own

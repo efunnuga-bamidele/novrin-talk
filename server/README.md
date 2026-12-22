@@ -106,6 +106,6 @@ dashboard on 443; 8443, 7881, 7882 and 13040-13042 are free, and 8443 is not in 
 
 ```sh
 python3 -m unittest server/tests/test_render.py server/tests/test_address.py   # quick, no containers
-server/tests/e2e.py                               # everything in rootless containers, about a minute
+server/tests/e2e.py                               # everything in rootless containers, about 3 minutes
 server/tests/host.py                              # install.sh for real, in a container that stands in for the server, about 5 minutes; not in CI
 ```

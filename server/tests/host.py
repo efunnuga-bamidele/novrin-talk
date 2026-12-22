@@ -123,6 +123,7 @@ def main():
             before = host(FIREWALL)
             print(install(), flush=True)
             probe()
+            restores()
             controls()
             new_address()
             print(host("/root/server/install.sh --uninstall 2>&1").strip(), flush=True)
@@ -151,6 +152,25 @@ def controls():
     check(other_service() == "200", "control: without the policy a container does reach the other service")
     install()
     check(other_service() == "000", "installing again puts the policy back")
+
+
+def restores():
+    """talk-admin with the real services: a restore, its undoing, and a Synapse that will not start on the backup."""
+    names = lambda: host("podman exec novrin-talk-postgres psql -U synapse -qAtc 'SELECT name FROM users ORDER BY name'").split()
+    up = lambda: host("systemctl is-active novrin-talk-{postgres,synapse,livekit,lkjwt}", must=False).split() == ["active"] * 4
+    version = lambda to: host(f"podman exec novrin-talk-postgres psql -U synapse -qc 'UPDATE schema_compat_version SET compat_version = {to}'")
+    before = names()
+    host("talk-admin backup /root/one.tar; talk-admin create-admin later --generate")
+    safety = re.search(r"Safety copy.*: (\S+)", host("talk-admin restore --overwrite /root/one.tar")).group(1)
+    check(names() == before and up(), "restore --overwrite, and all four services run")
+    host(f"talk-admin restore --overwrite {safety}")
+    check(len(names()) == len(before) + 1 and up(), "the safety copy undoes it")
+    old = host("podman exec novrin-talk-postgres psql -U synapse -qAtc 'SELECT compat_version FROM schema_compat_version'").strip()
+    version(9999)
+    host("talk-admin backup /root/newer.tar")
+    version(old)
+    said = host("talk-admin restore --overwrite /root/newer.tar 2>&1", must=False)
+    check("runs as before" in said and len(names()) == len(before) + 1 and up(), "a backup Synapse cannot start on: the old data is back", said[-600:])
 
 
 def new_address():
