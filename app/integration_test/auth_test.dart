@@ -473,7 +473,11 @@ void main() {
                 !known.outdated &&
                 known.deviceKeys.containsKey(deviceId);
           }, what: "Ada's app to know Bob's device");
-          await canRead((await adasRoom.sendTextEvent(text))!, text);
+          await adasRoom.sendTextEvent(text);
+          await waitFor(
+            () => bob.raw.getRoomById(adasRoom.id)?.lastEvent?.body == text,
+            what: 'the message "$text"',
+          );
         }
 
         bob = await device.start();
