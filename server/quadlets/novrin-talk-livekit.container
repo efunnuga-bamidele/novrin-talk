@@ -21,6 +21,8 @@ ReadOnly=true
 # Remembers the public address LiveKit is about to learn; novrin-talk-address.timer compares it later.
 ExecStartPre=-/usr/local/libexec/novrin-talk-address --starting
 Restart=on-failure
+MemoryMax=@LIVEKIT_MAX@
+MemorySwapMax=@SWAP_MAX@
 TimeoutStartSec=900
 
 [Install]

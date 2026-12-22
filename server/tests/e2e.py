@@ -10,12 +10,15 @@ import re
 import shlex
 import shutil
 import ssl
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.parse
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SERVER = Path(__file__).resolve().parents[1]
@@ -59,7 +62,7 @@ def curl(path, *args, port=PUBLIC, sni=NAME, host=None, data=None, token=None):
 
 class Stack:
     def __init__(self, base, ids):
-        self.base = base
+        self.base, self.limits = base, {}
         self.state, self.conf = base / "state", base / "conf"
         run(SERVER / "render.py", "--server-name", NAME, "--secrets", self.state / "secrets", "--out", base / "out",
             *(a for kv in zip(("UID", "GID", "DB_UID", "DB_GID"), ids) for a in ("--set", "%s=%s" % kv)),
@@ -99,7 +102,7 @@ class Stack:
 
     def quadlet(self, part):
         """The podman run arguments of a rendered quadlet, except what only systemd uses."""
-        args, image, command = [], None, []
+        args, image, command, size = [], None, [], {}
         for line in (self.base / f"out/quadlets/novrin-talk-{part}.container").read_text().splitlines():
             key, _, value = line.partition("=")
             flag = {"Volume": "-v", "User": "--user", "PublishPort": "-p", "EnvironmentFile": "--env-file",
@@ -118,6 +121,11 @@ class Stack:
                 image = value
             elif key == "Exec":
                 command = shlex.split(value)
+            elif key.startswith("Memory"):
+                size[key] = mib(value)
+        # systemd's limits, as Podman's: there the swap includes the memory.
+        args += ["--memory", f"{size['MemoryMax']}m", "--memory-swap", f"{size['MemoryMax'] + size['MemorySwapMax']}m"]
+        self.limits[part] = size.get("MemoryHigh", size["MemoryMax"])
         return [*args, image, *command]
 
     def up(self):
@@ -175,6 +183,38 @@ class Stack:
         run("podman", "network", "rm", "-f", P, check=False)
         # Files made by the containers' users belong to other user ids here.
         run("podman", "unshare", "rm", "-rf", self.base, check=False)
+
+
+def mib(size):
+    return int(size[:-1]) * {"M": 1, "G": 1024}[size[-1]]
+
+
+def memory(stack, when):
+    """What each service holds now, apart from file cache, against its limit; and that none was ever killed."""
+    for part, limit in stack.limits.items():
+        group = Path("/sys/fs/cgroup" + run("podman", "inspect", "--format", "{{.State.CgroupPath}}", f"{P}-{part}").stdout.strip())
+        stat = lambda name: dict(l.split() for l in (group / name).read_text().splitlines())
+        held = (int(stat("memory.stat")["anon"]) + int(stat("memory.stat")["shmem"])) >> 20
+        peak = int((group / "memory.peak").read_text()) >> 20
+        check(stat("memory.events")["oom_kill"] == "0" and held * 2 < limit,
+              f"memory {when}: {part} holds {held} MiB of {limit}, at most {peak} with file cache", stat("memory.events"))
+
+
+def picture(side):
+    """A PNG of side x side pixels, small as a file and large once it is opened."""
+    chunk = lambda kind, data: struct.pack("!I", len(data)) + kind + data + struct.pack("!I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", side, side, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(bytes((side * 3 + 1) * side), 1)) + chunk(b"IEND", b""))
+
+
+def large_pictures(stack, base, token):
+    """Synapse opens each picture to make small ones of it: that is what takes the most memory. It opens 10 at a time."""
+    photo = base / "large.png"
+    photo.write_bytes(picture(5600))  # Synapse refuses to open more than 32 million pixels
+    send = lambda _: curl("/_matrix/media/v3/upload", "--data-binary", f"@{photo}", "-H", "Content-Type: image/png", token=token)
+    with ThreadPoolExecutor(10) as pool:
+        codes = [status for status, _ in pool.map(send, range(10))]
+    check(codes == [200] * 10, "ten of the largest pictures at once", codes)
 
 
 def login(user, password):
@@ -504,6 +544,8 @@ def main():
         people(one, token, boss)
         raw_paths(token, room)
         big_bodies(base, token)
+        large_pictures(one, base, token)
+        memory(one, "after the uploads")
         sign_in_limits(one)
         codes = [login("ann", "wrong")[0] for _ in range(12)]
         check(codes[0] == 403 and codes[-1] == 429, "password guessing is slowed down", codes)
@@ -514,7 +556,7 @@ def main():
         logs = "".join(run("podman", "logs", f"{P}-{p}").stdout + run("podman", "logs", f"{P}-{p}").stderr for p in PARTS)
         values = re.findall(r"[0-9a-f]{64}", run("podman", "unshare", "cat", *(one.state / "secrets").iterdir()).stdout)
         check(len(values) >= 6 and not [v for v in values if v in logs], "no secret in the container logs")
-        print(run("podman", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", *(f"{P}-{p}" for p in PARTS)).stdout)
+        memory(one, "at the end")
 
         archive = base / "talk.tar"
         one.admin("backup", archive)
@@ -538,6 +580,7 @@ def main():
                      "-printf", "%U:%G\n").stdout.split()
         check(set(owners) == {"961:962"}, "a restore gives the files to this machine's user", set(owners))
         check("used" in two.admin("invites").stdout, "after restore, talk-admin still works")
+        memory(two, "after a restore")
         restore_over(two, base, archive, password)
         print("PASS")
     finally:

@@ -26,6 +26,9 @@ Notify=healthy
 
 [Service]
 Restart=on-failure
+MemoryHigh=@SYNAPSE_HIGH@
+MemoryMax=@SYNAPSE_MAX@
+MemorySwapMax=@SWAP_MAX@
 TimeoutStartSec=900
 
 [Install]

@@ -123,6 +123,19 @@ class Render(unittest.TestCase):
                 self.assertIn("User=973:974" if "postgres" in name else "User=971:972", lines)
                 self.assertFalse([l for l in lines if l.startswith("AddCapability")])
 
+    def test_every_service_has_a_memory_limit(self):
+        size = lambda text: int(text[:-1]) * {"M": 1, "G": 1024}[text[-1]]
+        total = 0
+        for name, text in self.files.items():
+            if name.endswith(".container"):
+                with self.subTest(name):
+                    limits = dict(re.findall(r"(?m)^(Memory\w+)=(\d+[MG])$", text.split("[Service]")[1]))
+                    self.assertEqual(set(limits) - {"MemoryHigh"}, {"MemoryMax", "MemorySwapMax"})
+                    self.assertLess(size(limits.get("MemoryHigh", "0M")), size(limits["MemoryMax"]))
+                    self.assertFalse("livekit" in name and "MemoryHigh" in limits)
+                    total += size(limits["MemoryMax"])
+        self.assertTrue(0 < total <= 4096, total)
+
     def test_bad_names_are_refused(self):
         for bad in ("", "localhost", "192.0.2.7", "Talk.example.org", "talk.example.org:8443", "a.b {", "a.b\nc.d", "-a.org"):
             with self.subTest(bad):

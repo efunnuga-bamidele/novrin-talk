@@ -22,6 +22,9 @@ Notify=healthy
 
 [Service]
 Restart=on-failure
+MemoryHigh=@POSTGRES_HIGH@
+MemoryMax=@POSTGRES_MAX@
+MemorySwapMax=@SWAP_MAX@
 TimeoutStartSec=900
 
 [Install]

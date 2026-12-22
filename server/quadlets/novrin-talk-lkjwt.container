@@ -29,6 +29,8 @@ ReadOnly=true
 
 [Service]
 Restart=on-failure
+MemoryMax=@LKJWT_MAX@
+MemorySwapMax=@SWAP_MAX@
 TimeoutStartSec=900
 
 [Install]

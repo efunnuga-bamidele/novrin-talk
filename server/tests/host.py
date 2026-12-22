@@ -128,6 +128,7 @@ def main():
             before = host(FIREWALL)
             print(install(), flush=True)
             probe()
+            memory_limits()
             sign_in_log()
             restores()
             nightly()
@@ -259,6 +260,16 @@ def updates():
     check("@after:" not in host("podman exec novrin-talk-postgres psql -U synapse -qAtc 'SELECT name FROM users'"), "the backup from before an update brings that state back")
     host("/root/server/install.sh --uninstall")
     check("Backup, read to its end" in install(), "after an uninstall, the kept data is backed up before a new install touches it")
+
+
+def memory_limits():
+    """systemd's limits hold for the containers themselves, not only for Podman's own process."""
+    for name in ("postgres", "synapse", "livekit", "lkjwt"):
+        show = lambda what: host(f"systemctl show -p {what} --value novrin-talk-{name}").strip()
+        group, limit = show("ControlGroup"), show("MemoryMax")
+        own = host(f"cat /proc/$(podman inspect -f '{{{{.State.Pid}}}}' novrin-talk-{name})/cgroup").strip()
+        real = host(f"cat /sys/fs/cgroup{group}/memory.max").strip()
+        check(group in own and limit == real != "max", f"{name} may use {int(real) >> 20} MiB", (group, limit, own, real))
 
 
 def sign_in_log():
