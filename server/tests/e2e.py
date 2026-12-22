@@ -206,6 +206,38 @@ def certificates(stack):
     check(certificate() != first, "ACME: issued again when it is gone")
 
 
+def powerless(stack):
+    for part in ("postgres", "synapse", "livekit", "lkjwt"):
+        rows = run("podman", "top", f"{P}-{part}", "user", "capeff", "capbnd").stdout.splitlines()[1:]
+        check(rows and all(r.split()[0] != "root" and r.split()[1:] == ["none", "none"] for r in rows),
+              f"no process of {part} is root or has a capability", rows)
+
+
+def people(stack, ann, boss):
+    """Finding each other, making groups, and calls started by people without any power in the room."""
+    post = lambda path, data, token: curl(f"/_matrix/client/v3/{path}", data=data, token=token)
+    found = lambda text: [r["user_id"] for r in json.loads(post("user_directory/search", {"search_term": text}, ann)[1])["results"]]
+    stack.wait(lambda: found("bos"), "the user directory")  # Synapse fills it in the background
+    check(found("bos") == [f"@boss:{NAME}"], "people find each other before they share a room", found("bos"))
+    check(f"@talk-admin:{NAME}" not in found("talk"), "but not the account talk-admin works with", found("talk"))
+    guests = [f"@guest{n}:{NAME}" for n in range(60)]
+    status, body = post("createRoom", {"invite": guests[:30]}, boss)
+    check(status == 200, "a group of 30 at once", (status, body))
+    status, body = post("createRoom", {"invite": guests}, boss)
+    check(status == 400 and "so many" in body, "a group of 60 at once is refused", (status, body))
+
+    call, legacy = "org.matrix.msc3401.call.member", "m.call.member"
+    room = json.loads(post("createRoom", {"power_level_content_override": {"events": {call: 0, legacy: 0}}}, boss)[1])["room_id"]
+    codes = [post(f"rooms/{room}/invite", {"user_id": u}, boss)[0] for u in [f"@ann:{NAME}", *guests[:29]]]
+    check(set(codes) == {200}, "30 people added one by one", codes)
+    check(post(f"rooms/{room}/join", {}, ann)[0] == 200, "ann joins, with power level 0")
+    key = urllib.parse.quote(f"_@ann:{NAME}_PHONE_m.call", safe="")
+    send = lambda kind: curl(f"/_matrix/client/v3/rooms/{room}/state/{kind}/{key}", "-X", "PUT", data={}, token=ann)
+    for kind in (call, legacy):
+        check(send(kind)[0] == 200, f"she can send {kind} where the room allows it", send(kind))
+    check(send("org.example.other")[0] == 403, "and nothing that the room does not allow")
+
+
 def raw_paths(token, room):
     """Requests go on exactly as sent, so what Caddy lets through must be what Synapse will match."""
     attack = "/_synapse/admin/v2/users/..%2f..%2f..%2f..%2f_matrix%2fclient%2fx"
@@ -370,6 +402,12 @@ def main():
         code = re.search(r"Invite code: (\S+)", one.admin("invite").stdout).group(1)
         revoked = re.search(r"Invite code: (\S+)", one.admin("invite").stdout).group(1)
         one.admin("revoke", revoked)
+        # As Synapse itself made them for earlier versions of talk-admin.
+        service = run("podman", "unshare", "cat", one.state / "secrets/admin_token").stdout.strip()
+        tokens = f"http://127.0.0.1:{SYNAPSE}/_synapse/admin/v1/registration_tokens"
+        run("curl", "-fsS", "-H", f"Authorization: Bearer {service}", "-d", '{"token": "-a.B~3_x-"}', f"{tokens}/new")
+        one.admin("revoke", "-a.B~3_x-")
+        check("-a.B~3_x-" not in one.admin("invites").stdout, "a code that starts with - can be revoked")
         password = "correct horse"
         check(register("eve", password, revoked)[0] == 401, "a revoked code is refused")
         status, ann = register("ann", password, code)
@@ -379,7 +417,9 @@ def main():
         generated = re.search(r"only now\): (\S+)", one.admin("create-admin", "boss", "--generate").stdout).group(1)
         check(login("boss", generated)[0] == 200, "create-admin")
         generated = re.search(r"only now\): (\S+)", one.admin("reset-password", "boss", "--generate").stdout).group(1)
-        check(login("boss", generated)[0] == 200, "reset-password")
+        status, body = login("boss", generated)
+        check(status == 200, "reset-password")
+        boss = json.loads(body)["access_token"]
 
         status, body = login("ann", password)
         token = json.loads(body)["access_token"]
@@ -411,6 +451,8 @@ def main():
         out = run("podman", "exec", f"{P}-synapse", "curl", "-sS", "--max-time", "5", "http://1.1.1.1/", check=False)
         check(out.returncode != 0, "the containers cannot call out", out.stdout[:80])
 
+        powerless(one)
+        people(one, token, boss)
         raw_paths(token, room)
         big_bodies(base, token)
         sign_in_limits(one)

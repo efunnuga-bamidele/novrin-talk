@@ -43,6 +43,9 @@ trusted_key_servers: []
 allow_public_rooms_over_federation: false
 require_auth_for_profile_requests: true
 enable_metrics: false
+# Everybody here was invited, so people find each other by name before they share a room.
+user_directory:
+  search_all_users: true
 
 # failed_attempts counts wrong passwords for one account, from everywhere together. When it is full the
 # right password is refused too, so it must empty faster than a stranger can fill it. One address gets
@@ -59,6 +62,12 @@ rc_registration: { per_second: 0.05, burst_count: 10 }
 rc_registration_token_validity: { per_second: 0.05, burst_count: 5 }
 # Calls send key and keep-alive events in bursts.
 rc_message: { per_second: 1, burst_count: 30 }
+# Somebody can make a group of about 30, or add as many one by one; after that it is 6 invites a minute.
+# per_room is also the most people one new group can start with. per_user is about the invited person.
+rc_invites:
+  per_room: { per_second: 0.1, burst_count: 40 }
+  per_issuer: { per_second: 0.1, burst_count: 40 }
+  per_user: { per_second: 0.003, burst_count: 10 }
 rc_delayed_event_mgmt: { per_second: 1, burst_count: 20 }
 
 # Calls (MatrixRTC).

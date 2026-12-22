@@ -49,6 +49,7 @@ the Talk site on its normal port 443, inside the home only.
 ## Manage
 
 `talk-admin invites`, `revoke CODE`, `reset-password USER` (`--keep-devices` to not sign them out).
+Everybody with an account can find everybody else by name. One person can invite 40 people at once, then six a minute.
 One address gets 10 sign-ins, then one a minute; an account takes 20 wrong passwords, then six a minute. If fail2ban runs,
 10 refused sign-ins in 10 minutes ban an outside address for an hour.
 

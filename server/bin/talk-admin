@@ -87,14 +87,14 @@ def private_file(path, data):
     tmp.rename(path)
 
 
-def register_admin(user, password):
+def register_admin(user, password, kind=None):
     """Register through the shared secret, which only this machine has."""
     text = (SECRETS / "synapse.yaml").read_text()
     shared = re.search(r'^registration_shared_secret: "(.+)"$', text, re.M).group(1)
     nonce = api("GET", "/_synapse/admin/v1/register")["nonce"]
-    mac = hmac.new(shared.encode(), "\0".join((nonce, user, password, "admin")).encode(), hashlib.sha1)
+    mac = hmac.new(shared.encode(), "\0".join((nonce, user, password, "admin", *([kind] if kind else []))).encode(), hashlib.sha1)
     return api("POST", "/_synapse/admin/v1/register", {
-        "nonce": nonce, "username": user, "password": password, "admin": True, "mac": mac.hexdigest()})
+        "nonce": nonce, "username": user, "password": password, "admin": True, "user_type": kind, "mac": mac.hexdigest()})
 
 
 def ask_password(generate):
@@ -124,8 +124,8 @@ def show(user, password, generate):
 def cmd_setup(_):
     """Used by install.sh: the account this tool works with."""
     if not (SECRETS / "admin_token").exists():
-        # Its random password is not kept: only the token is used.
-        token = register_admin(SERVICE_USER, secrets.token_urlsafe(32))["access_token"]
+        # Its random password is not kept: only the token is used. Nobody finds a "support" account by searching.
+        token = register_admin(SERVICE_USER, secrets.token_urlsafe(32), "support")["access_token"]
         private_file(SECRETS / "admin_token", token.encode() + b"\n")
 
 

@@ -7,8 +7,11 @@ import subprocess
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
+from contextlib import redirect_stdout
 from importlib.util import module_from_spec, spec_from_loader
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 from xml.etree import ElementTree
 
 SERVER = Path(__file__).resolve().parents[1]
@@ -66,6 +69,43 @@ class Render(unittest.TestCase):
         module.no_other_users(path)
         self.assertEqual(path.read_text(), new)
 
+    def talk_admin(self, *args, answer=None):
+        """What talk-admin asks Synapse for: [(method, path, body)]."""
+        loader = SourceFileLoader("talk_admin", str(SERVER / "bin/talk-admin"))
+        module, asked = module_from_spec(spec_from_loader("talk_admin", loader)), []
+        loader.exec_module(module)
+        module.SYSTEMD, module.server_name = False, lambda: NAME
+        module.admin = lambda method, path, body=None: asked.append((method, path, body)) or answer or body
+        old = os.umask(0)
+        os.umask(old)
+        try:
+            with mock.patch("sys.argv", ["talk-admin", *args]), redirect_stdout(StringIO()):
+                module.main()
+        finally:
+            os.umask(old)
+        return asked
+
+    def test_revoke_takes_any_code(self):
+        for args in (["-aB3-x_"], ["--uses"], ["--", "-aB3-x_"], ["aB3-x_"]):
+            with self.subTest(args):
+                self.assertEqual(self.talk_admin("revoke", *args), [("DELETE", f"/v1/registration_tokens/{args[-1]}", None)])
+
+    def test_new_codes_are_letters_and_digits(self):
+        codes = [self.talk_admin("invite")[0][2].get("token", "") for _ in range(50)]
+        self.assertEqual(len(set(codes)), 50)
+        for code in codes:
+            self.assertRegex(code, r"^[A-Za-z0-9]{16}$")
+
+    def test_containers_have_no_capabilities(self):
+        containers = {n: t.splitlines() for n, t in self.files.items() if n.endswith(".container")}
+        self.assertEqual(len(containers), 4)
+        for name, lines in containers.items():
+            with self.subTest(name):
+                self.assertIn("DropCapability=all", lines)
+                self.assertIn("NoNewPrivileges=true", lines)
+                self.assertRegex("\n".join(lines), r"(?m)^User=[1-9]\d*:[1-9]\d*$")
+                self.assertFalse([l for l in lines if l.startswith("AddCapability")])
+
     def test_bad_names_are_refused(self):
         for bad in ("", "localhost", "192.0.2.7", "Talk.example.org", "talk.example.org:8443", "a.b {", "a.b\nc.d", "-a.org"):
             with self.subTest(bad):
@@ -77,6 +117,16 @@ class Render(unittest.TestCase):
                      "allow_guest_access: false", "url_preview_enabled: false", "enable_metrics: false", "    x_forwarded: true",
                      "      - names: [client, openid]"):
             self.assertIn(line, config.splitlines())
+
+    def test_people_find_each_other_and_make_groups(self):
+        config = self.files["conf/synapse/homeserver.yaml"]
+        self.assertIn("\nuser_directory:\n  search_all_users: true\n", config)
+        limits = {k: (float(rate), int(burst)) for k, rate, burst in
+                  re.findall(r"(?m)^  (per_\w+): \{ per_second: ([\d.]+), burst_count: (\d+) \}$", config)}
+        self.assertEqual(set(limits), {"per_room", "per_issuer", "per_user"})
+        for key in ("per_room", "per_issuer"):  # a group of about 30 at once, but not a stream of invites
+            self.assertTrue(30 <= limits[key][1] <= 50 and limits[key][0] <= 0.1, limits)
+        self.assertTrue(limits["per_user"][1] <= 10 and limits["per_user"][0] <= 0.003, limits)
 
     def test_well_known(self):
         body = json.loads(re.search(r"respond `(\{\"m\.homeserver.*)`", self.caddy).group(1))
