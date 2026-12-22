@@ -109,7 +109,10 @@ class TalkShell extends StatelessWidget {
                         framed: !one,
                         back: one ? onCloseChat : null,
                         child: open
-                            ? KeyedSubtree(key: ValueKey(chatId), child: chat!)
+                            ? KeyedSubtree(
+                                key: PageStorageKey('chat $chatId'),
+                                child: chat!,
+                              )
                             : const _NoChat(),
                       ),
                     ),
@@ -126,7 +129,10 @@ class TalkShell extends StatelessWidget {
                         back: three ? null : onCloseInfo,
                         // Mounted while hidden too, to keep its place.
                         child: hasInfo
-                            ? KeyedSubtree(key: ValueKey(chatId), child: info!)
+                            ? KeyedSubtree(
+                                key: PageStorageKey('info $chatId'),
+                                child: info!,
+                              )
                             : const SizedBox(),
                       ),
                     ),

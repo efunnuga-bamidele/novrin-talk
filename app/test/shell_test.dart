@@ -323,6 +323,55 @@ void main() {
     expect(about().pixels, 0, reason: 'another chat');
   });
 
+  testWidgets("a chat never starts at another chat's place", (tester) async {
+    Future<void> show(String id) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: talkTheme(TalkStyle.navyTeal, Brightness.dark),
+          home: TalkShell(
+            list: const SizedBox(),
+            chatId: id,
+            chat: Column(
+              children: [
+                Expanded(
+                  child: ListView(
+                    // The same in every chat, as the chat screen would have it.
+                    key: const PageStorageKey('messages'),
+                    children: [
+                      for (var i = 0; i < 90; i++)
+                        SizedBox(height: 30, child: Text('Message $i')),
+                    ],
+                  ),
+                ),
+                const TextField(),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    ScrollPosition position(Type inside) => tester
+        .state<ScrollableState>(
+          find.descendant(
+            of: find.byType(inside),
+            matching: find.byType(Scrollable),
+          ),
+        )
+        .position;
+
+    await show('a');
+    position(ListView).jumpTo(600);
+    await tester.pumpAndSettle();
+    await show('b');
+    expect(position(ListView).pixels, 0);
+    await show('a');
+    // The message field has no key of its own and must not take the place of
+    // something else in the chat.
+    expect(position(TextField).pixels, 0);
+  });
+
   testWidgets('Tab finishes one pane before the next', (tester) async {
     addTearDown(tester.view.reset);
     Widget pane(String name) => Column(
