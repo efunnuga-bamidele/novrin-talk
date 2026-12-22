@@ -1,5 +1,5 @@
-// A kept session on a fake network. The encryption library is faked too: it is
-// built with the app only.
+// Signing in and kept sessions, on a fake network and with a fake encryption
+// library.
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,26 +10,9 @@ import 'package:http/testing.dart';
 import 'package:matrix/matrix.dart' hide Level;
 import 'package:novrin_talk/core/store.dart';
 import 'package:novrin_talk/core/talk_client.dart';
-// ignore: implementation_imports, the only way to fake the library.
-import 'package:vodozemac/src/generated/bindings.dart';
-// ignore: implementation_imports
-import 'package:vodozemac/src/generated/frb_generated.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-const _pickle = 'stored olm account';
-
-class FakeAccount extends Fake implements VodozemacAccount {
-  @override
-  String pickleEncrypted({required Object? pickleKey}) => _pickle;
-}
-
-/// Loads a stored account, and can do nothing else.
-class FakeVodozemac extends Fake implements RustLibApi {
-  @override
-  VodozemacAccount crateBindingsVodozemacAccountFromPickleEncrypted({
-    required String pickle,
-    required Object? pickleKey,
-  }) => FakeAccount();
-}
+import '../support/fake_vodozemac.dart';
 
 void main() {
   late Directory dir;
@@ -41,19 +24,28 @@ void main() {
   /// `host path` of every request.
   late List<String> requests;
 
+  /// What the servers answer instead of the usual, by the end of the path.
+  late Map<String, http.Response Function(http.Request)> answers;
+
   /// Where `.well-known` of example.org points to, if anywhere.
   String? delegatedTo;
   setUp(() {
     requests = [];
+    answers = {};
+    FakeVodozemac.instance.calls.clear();
     delegatedTo = null;
   });
+
+  http.Response json(int status, Object? body) =>
+      http.Response(jsonEncode(body), status);
 
   /// Every server answers `/versions`, and has ended all sessions.
   Future<http.Response> network(http.Request request) async {
     final path = request.url.path;
     requests.add('${request.url.host} $path');
-    http.Response json(int status, Object body) =>
-        http.Response(jsonEncode(body), status);
+    for (final MapEntry(key: end, value: answer) in answers.entries) {
+      if (path.endsWith(end)) return answer(request);
+    }
     if (path == '/.well-known/matrix/client') {
       return request.url.host == 'example.org' && delegatedTo != null
           ? json(200, {
@@ -70,30 +62,44 @@ void main() {
     return json(401, {'errcode': 'M_UNKNOWN_TOKEN', 'error': 'Unknown token'});
   }
 
-  /// A client whose session at `matrix.example.org`, of an account at
-  /// `example.org`, the server has ended.
-  Future<TalkClient> endedSession() async {
-    final database = await MatrixSdkDatabase.init(
-      'talk',
-      database: await openTalkStore('talk', keys, directory: dir),
-    );
-    await database.storeClient(
-      homeserverUrl: 'https://matrix.example.org',
-      token: 'token',
-      userId: UserId('@ada:example.org'),
-      deviceId: DeviceId('DEVICE'),
-      olmAccount: _pickle,
-    );
-    await database.close();
-
+  Future<TalkClient> open() async {
     final client = await TalkClient.open(
       name: 'talk',
       keys: keys,
       directory: dir,
-      initEncryption: () async => RustLib.initMock(api: FakeVodozemac()),
+      initEncryption: FakeVodozemac.load,
       transport: MockClient(network),
     );
     addTearDown(client.dispose);
+    return client;
+  }
+
+  /// Runs [action] on the store, which no client may have open.
+  Future<T> inStore<T>(Future<T> Function(Database, DatabaseApi) action) async {
+    final store = await openTalkStore('talk', keys, directory: dir);
+    final database = await MatrixSdkDatabase.init('talk', database: store);
+    try {
+      return await action(store, database);
+    } finally {
+      await database.close();
+    }
+  }
+
+  /// Stores a session at `matrix.example.org`, of an account at `example.org`.
+  Future<void> storeSession({required String? olmAccount}) => inStore(
+    (_, database) => database.storeClient(
+      homeserverUrl: 'https://matrix.example.org',
+      token: 'token',
+      userId: UserId('@ada:example.org'),
+      deviceId: DeviceId('DEVICE'),
+      olmAccount: olmAccount,
+    ),
+  );
+
+  /// A client whose session the server has ended.
+  Future<TalkClient> endedSession() async {
+    await storeSession(olmAccount: storedOlmAccount);
+    final client = await open();
     final ended = client.onSessionState.firstWhere(
       (state) => state == SessionState.signedOutByServer,
     );
@@ -138,5 +144,59 @@ void main() {
     );
     expect(requests.last, 'new.example.org /_matrix/client/v3/login');
     await expectLater(client.connect('other.example.org'), otherServer);
+  });
+
+  group('of a sign-up', () {
+    const token = 'm.login.registration_token';
+
+    /// The answer of a server that wants [stages], of which [done] are done.
+    http.Response wants(List<String> stages, {List<String> done = const []}) =>
+        json(401, {
+          'session': 'uia session',
+          'flows': [
+            {'stages': stages},
+          ],
+          'completed': done,
+          'params': <String, Object?>{},
+        });
+
+    /// How many attempts are kept after the server refused one.
+    Future<int> keptAfterRefusal() async {
+      final client = await open();
+      await client.connect('example.org');
+      await expectLater(
+        client.register(
+          inviteCode: 'code',
+          username: 'ada',
+          password: 'password',
+          displayName: 'Ada',
+        ),
+        throwsA(
+          isA<AuthRefused>().having((e) => e.code, 'code', 'M_UNRECOGNIZED'),
+        ),
+      );
+      await client.dispose();
+      return inStore(
+        (store, _) async =>
+            (await store.query('talk_pending_registration')).length,
+      );
+    }
+
+    test('nothing is kept when the app cannot do a stage', () async {
+      answers['/register'] = (_) => wants(['m.login.recaptcha']);
+      expect(await keptAfterRefusal(), 0);
+    });
+
+    test('nor when that shows after the code was sent', () async {
+      answers['/register'] = (request) => request.body.contains(token)
+          ? wants([token, 'm.login.recaptcha'], done: [token])
+          : wants([token]);
+      expect(await keptAfterRefusal(), 0);
+    });
+
+    test('the session that holds the code is kept', () async {
+      answers['/register'] = (_) => wants([token]);
+      expect(await keptAfterRefusal(), 1);
+    });
   });
 }

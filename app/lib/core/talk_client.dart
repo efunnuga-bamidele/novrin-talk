@@ -377,6 +377,12 @@ class TalkClient {
             await _pending.remove(server, code);
             rethrow;
           }
+          final next = _nextStage(e);
+          if (next == null) {
+            // It can't be finished, so nothing of it is kept.
+            await _pending.remove(server, code);
+            throw const AuthRefused('M_UNRECOGNIZED');
+          }
           // Saved before the code is sent: from then on the server accepts the
           // code in this session only.
           pending ??= await _pending.add(
@@ -385,10 +391,8 @@ class TalkClient {
             session: session,
             password: password,
           );
-          final next = _nextStage(e);
-          if (next == null || next == auth?.type) {
-            throw const AuthRefused('M_UNRECOGNIZED');
-          }
+          // Not accepted. The session may hold the code all the same.
+          if (next == auth?.type) throw const AuthRefused('M_UNRECOGNIZED');
           auth = matrix.AuthenticationData(
             type: next,
             session: session,
