@@ -126,6 +126,7 @@ def main():
             probe()
             sign_in_log()
             restores()
+            own_users()
             controls()
             new_address()
             print(host("/root/server/install.sh --uninstall 2>&1").strip(), flush=True)
@@ -173,6 +174,46 @@ def restores():
     version(old)
     said = host("talk-admin restore --overwrite /root/newer.tar 2>&1", must=False)
     check("runs as before" in said and len(names()) == len(before) + 1 and up(), "a backup Synapse cannot start on: the old data is back", said[-600:])
+
+
+def own_users():
+    """The containers' own users: an update from the fixed ids of earlier versions, and a move to a machine with other ids."""
+    names = lambda: host("podman exec novrin-talk-postgres psql -U synapse -qAtc 'SELECT name FROM users ORDER BY name'").split()
+    ids = lambda: host("id -u novrin-talk; id -u novrin-talk-db").split()
+
+    def theirs(text):
+        talk, db = ids()
+        folders = host("cd /var/lib/novrin-talk; find synapse secrets/{synapse.yaml,lkjwt.yaml,livekit.keys} -printf '%u:%g\\n' | sort -u; "
+                       "find postgres -printf '%u:%g\\n' | sort -u").split()
+        run = host("for c in synapse livekit lkjwt postgres; do stat -c %u /proc/$(podman inspect -f '{{.State.Pid}}' novrin-talk-$c); done").split()
+        check(folders == ["novrin-talk:novrin-talk", "novrin-talk-db:novrin-talk-db"] and run == [talk] * 3 + [db], text, (folders, run, talk, db))
+    theirs("the containers and their files belong to users of their own")
+    people = names()
+    host("""set -e; systemctl stop novrin-talk-{lkjwt,livekit,synapse,postgres}
+cd /var/lib/novrin-talk; chown -R 991:991 synapse secrets/{synapse.yaml,lkjwt.yaml,livekit.keys}; chown -R 999:999 postgres
+cd /etc/containers/systemd; sed -i 's/^User=.*/User=991:991/' novrin-talk-{synapse,livekit,lkjwt}.container
+sed -i 's/^User=.*/User=999:999/' novrin-talk-postgres.container
+userdel novrin-talk; userdel novrin-talk-db; rm /etc/sysusers.d/novrin-talk.conf
+systemctl daemon-reload; systemctl start novrin-talk-{postgres,synapse,livekit,lkjwt}""")
+    check(names() == people, "control: an install with the old ids runs")
+    install()
+    theirs("an update hands its files over")
+    check(names() == people, "and it has its accounts")
+    host("systemctl stop novrin-talk-{lkjwt,synapse,postgres}; chown 999:999 /var/lib/novrin-talk/postgres{,/base}")
+    install()
+    theirs("one that was interrupted is finished by the next run")
+    check(names() == people, "and it has its accounts")
+
+    old = ids()
+    host(f"talk-admin backup /root/move.tar; echo {NAME} | /root/server/install.sh --uninstall --delete-data")
+    check(not host("getent passwd novrin-talk novrin-talk-db; getent group novrin-talk novrin-talk-db; ls /etc/sysusers.d/novrin-talk.conf", must=False),
+          "--delete-data removes the users")
+    host(f"useradd -r -u {old[0]} other-one; useradd -r -u {old[1]} other-two")
+    install()
+    check(not set(ids()) & set(old), "on the next machine the users have other ids", (old, ids()))
+    host("talk-admin restore /root/move.tar")
+    theirs("a restore there gives the files to its own users")
+    check(names() == people, "and it has the accounts")
 
 
 def sign_in_log():

@@ -9,7 +9,7 @@
 # --zone: the firewalld zone that gets the ports, instead of the one your home network is in.
 # --dry-run prints every step and changes nothing. --uninstall keeps /var/lib/novrin-talk (messages,
 # media, secrets) and the archive for the nightly backup; --delete-data removes those too, after you type
-# the server name. Copies in restic snapshots and elsewhere stay: it says how to remove them.
+# the server name, and the users this script made. Copies in restic snapshots and elsewhere stay: it says how to remove them.
 set -euo pipefail
 
 HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -27,7 +27,8 @@ POLICY=$ROOT/etc/firewalld/policies/novrin-talk.xml
 ADMIN=$ROOT/usr/local/bin/talk-admin
 ADDRESS=$ROOT/usr/local/libexec/novrin-talk-address
 TIMER=$ROOT/etc/systemd/system/novrin-talk-address
-UID_TALK=991
+USERS=(novrin-talk novrin-talk-db) # Synapse and calls; PostgreSQL
+SYSUSERS=$ROOT/etc/sysusers.d/novrin-talk.conf # those of them that this script made, and no others
 SERVICES=(novrin-talk-postgres novrin-talk-synapse novrin-talk-livekit novrin-talk-lkjwt)
 PORTS=(8443/tcp 7881/tcp 7882/udp)
 
@@ -162,6 +163,45 @@ tidy_caddy_logs() {
   done
 }
 
+made_user() { grep -qs "^u $1 " "$SYSUSERS"; }
+
+user_ids() { # UID:GID of $1, which must be a system user that shares them with nobody
+  local uid='' gid=''
+  IFS=: read -r _ _ uid gid _ < <(getent passwd "$1") || die "there is no user $1"
+  if ((uid < 1 || uid > 999 || gid < 1 || gid > 999)) || [[ $(getent passwd "$uid" | cut -d: -f1) != "$1" ||
+    $(getent group "$gid" | cut -d: -f1) != "$1" ]]; then die "the user $1 is not a system user with ids of its own"; fi
+  echo "$uid:$gid"
+}
+
+check_users() { # before anything is changed
+  local user
+  for user in "${USERS[@]}"; do
+    if getent passwd "$user" >/dev/null; then user_ids "$user" >/dev/null
+    elif ! made_user "$user" && getent group "$user" >/dev/null; then die "there is a group $user, but no such user"; fi
+  done
+}
+
+make_users() { # systemd picks free ids. The line is written first, so no user of ours is ever without one
+  local user missing=0
+  for user in "${USERS[@]}"; do
+    ! getent passwd "$user" >/dev/null || continue
+    missing=1
+    made_user "$user" || { install -d -m 0755 "$(dirname "$SYSUSERS")"; echo "u $user - \"Novrin Talk\"" >>"$SYSUSERS"; }
+  done
+  ((!missing)) || systemd-sysusers "$SYSUSERS"
+}
+
+delete_users() {
+  local user
+  [[ -f $SYSUSERS ]] || return 0
+  for user in "${USERS[@]}"; do
+    made_user "$user" || continue
+    ! getent passwd "$user" >/dev/null || run userdel "$user" || { echo "    delete the user $user yourself" >&2; return 0; }
+    ((dry)) || ! getent group "$user" >/dev/null || groupdel "$user"
+  done
+  run rm -f "$SYSUSERS"
+}
+
 delete_folder() { # one of this script's own folders, and never through a link
   case $1 in "$STATE" | "$CONF") ;; *) die "not a folder of Novrin Talk: $1" ;; esac
   [[ ! -L $1 ]] || die "$1 is a link. Look at it and delete it yourself"
@@ -212,6 +252,7 @@ if ((uninstall)); then
     [[ ! -d $(dirname "$LOG") ]] || run rmdir -- "$(dirname "$LOG")" || true
     [[ ! -d $NIGHTLY || -L $NIGHTLY ]] || run rmdir -- "$NIGHTLY" || true
     delete_folder "$CONF"
+    delete_users
     cat <<TEXT
 
 NOT deleted, because this script cannot reach it all: older copies of the messages, media and server keys in
@@ -224,14 +265,14 @@ TEXT
   else
     run rm -f "$CONF/firewall-ports"
     [[ ! -f $NIGHTLY/talk.tar ]] || echo "Kept: $NIGHTLY/talk.tar, the last archive for the nightly backup. It has the messages and keys."
-    echo "Kept: $STATE and $CONF. Running install.sh --server-name ${installed:-NAME} brings everything back."
+    echo "Kept: $STATE and $CONF, and the users the data belongs to. Running install.sh --server-name ${installed:-NAME} brings everything back."
   fi
   echo "Remove the router's port forwards yourself."
   exit 0
 fi
 
 say "Check"
-for tool in podman caddy python3 openssl systemctl firewall-cmd firewall-offline-cmd ip; do
+for tool in podman caddy python3 openssl systemctl systemd-sysusers getent firewall-cmd firewall-offline-cmd ip; do
   command -v "$tool" >/dev/null || die "$tool is missing"
 done
 [[ -z $installed || $installed == "$name" ]] ||
@@ -239,10 +280,11 @@ done
 firewall-cmd -q --state 2>/dev/null ||
   die "firewalld is not running. It keeps the Talk containers away from this machine's other services"
 find_zone
+check_users
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# Also checks the name. The secrets made here are thrown away.
-python3 "$HERE/render.py" --server-name "$name" --secrets "$work/check-secrets" --out "$work/check"
+# Also checks the name. The secrets made here are thrown away, and the ids are not used: the users may not exist yet.
+python3 "$HERE/render.py" --set UID=1 --set GID=1 --set DB_UID=1 --set DB_GID=1 --server-name "$name" --secrets "$work/check-secrets" --out "$work/check"
 if [[ -z $installed ]]; then
   busy=$(ss -Htuln | awk '{print $5}' | grep -E ':(8443|7881|7882|13040|13041|13042)$' || true)
   [[ -z $busy ]] || die "these addresses are already in use: ${busy//$'\n'/ }"
@@ -251,16 +293,19 @@ echo "    Server name: $name   Caddyfile: $caddyfile   Talk site: $SITE"
 
 say "Files and secrets (existing secrets are kept; new ones are mode 0600)"
 if ((dry)); then
+  echo "    would make the system users ${USERS[*]} if they are missing"
   echo "    would write: $CONF, $STATE/secrets, ${SERVICES[*]/#/$UNITS/}, $UNITS/novrin-talk.network, $ADMIN, $ADDRESS, $TIMER.timer"
 else
   install -d -m 0755 "$CONF" "$UNITS" "$(dirname "$ADMIN")" "$(dirname "$ADDRESS")" "$(dirname "$TIMER")"
   echo "$name" >"$CONF/server-name"
   install -d -m 0700 "$STATE" "$STATE/secrets"
-  install -d -m 0700 -o 999 -g 999 "$STATE/postgres" # the postgres user in its image
-  install -d -m 0700 -o "$UID_TALK" -g "$UID_TALK" "$STATE/synapse"
-  python3 "$HERE/render.py" --server-name "$name" --secrets "$STATE/secrets" --out "$work/new"
-  # The containers run as this user; the folder above stays root's.
-  chown "$UID_TALK:$UID_TALK" "$STATE"/secrets/{synapse.yaml,lkjwt.yaml,livekit.keys}
+  make_users
+  talk=$(user_ids "${USERS[0]}") db=$(user_ids "${USERS[1]}")
+  for folder in postgres synapse; do [[ ! -L $STATE/$folder ]] || die "$STATE/$folder is a link"; done
+  # One that is there keeps its owner until the services are stopped, below.
+  [[ -e $STATE/postgres ]] || install -d -m 0700 -o "${db%:*}" -g "${db#*:}" "$STATE/postgres"
+  [[ -e $STATE/synapse ]] || install -d -m 0700 -o "${talk%:*}" -g "${talk#*:}" "$STATE/synapse"
+  python3 "$HERE/render.py" --set "UID=${talk%:*}" --set "GID=${talk#*:}" --set "DB_UID=${db%:*}" --set "DB_GID=${db#*:}" --server-name "$name" --secrets "$STATE/secrets" --out "$work/new"
   cp -R "$work/new/conf/." "$CONF/"
   if [[ ! -f $CONF/refuse.key ]]; then # shown to clients that ask the public port for another name
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj /CN=invalid \
@@ -297,6 +342,15 @@ fi
 
 say "Containers (the first start downloads about 600 MB)"
 run systemctl daemon-reload
+if ((dry)); then echo "    would give the data to ${USERS[*]}, with the services stopped, if it is not theirs"
+else
+  if [[ $(stat -c %u:%g "$STATE/postgres") != "$db" || $(stat -c %u:%g "$STATE/synapse") != "$talk" ]]; then
+    echo "    The data goes to the users ${USERS[*]}. If this is interrupted, run install.sh again."
+    for s in "${SERVICES[@]}"; do systemctl stop "$s.service" || die "$s does not stop, so the data was left alone"; done
+    TALK_STATE=$STATE "$ADMIN" own "$talk" "$db"
+  fi
+  chown "$talk" "$STATE"/secrets/{synapse.yaml,lkjwt.yaml,livekit.keys} # the folder stays root's
+fi
 for s in "${SERVICES[@]}"; do run systemctl restart "$s.service"; done
 run systemctl enable --now novrin-talk-address.timer
 run "$ADMIN" setup

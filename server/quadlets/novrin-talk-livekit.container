@@ -8,7 +8,7 @@ After=network-online.target
 [Container]
 ContainerName=@PREFIX@-livekit
 Image=docker.io/livekit/livekit-server:v1.14.1@sha256:c706987d9ce8f8259cf715c26d1ae079e9b381546a1fb3b012d363bd44ec0e8f
-User=@UID@:@UID@
+User=@UID@:@GID@
 Network=@LIVEKIT_NETWORK@
 Volume=@CONF@/livekit:/config:ro,z
 Volume=@SECRETS@/livekit.keys:/secrets/livekit.keys:ro,z

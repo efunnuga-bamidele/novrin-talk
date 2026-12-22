@@ -66,6 +66,9 @@ file's name; restoring that file with `--overwrite` undoes the restore. It takes
 Delete it when you no longer need it. Losing power in the moment of the swap is the one case it does not undo by
 itself: then restore the safety copy.
 
+A backup runs while people use the server. It takes only files from Synapse's own media folder: it follows no links,
+and says so if it finds any.
+
 The file holds the server's keys: whoever has it can become this server. If Novrin Server's nightly backup
 exists, `install.sh` adds a fresh archive to it (`/var/lib/novrin-server/novrin-talk/talk.tar`), which
 takes as much disk space as the media again.
@@ -77,7 +80,7 @@ the router forwards. Turn the old one off first; two servers must not run under 
 
 `sudo server/install.sh --uninstall` removes everything but the data (`/var/lib/novrin-talk`) and
 `/etc/novrin-talk`, and the last nightly archive. `--delete-data` removes those too, with the safety copies and
-the sign-in log, after you type the name. It cannot reach older copies: they stay in the restic snapshots and in
+the sign-in log, and the two users if install.sh made them, after you type the name. It cannot reach older copies: they stay in the restic snapshots and in
 every backup file you made. For the snapshots, in each restic repository:
 
 ```sh
@@ -90,7 +93,10 @@ Remove the router forwards yourself.
 ## How it is closed off
 
 - Only the paths in `templates/novrin-talk.caddyfile` answer; the rest is 404, `/_synapse/admin` included.
-- All four containers run as an ordinary user, without any capability and without a way to gain one.
+- All four containers run as a system user that nothing else uses, without any capability and without a way to
+  gain one: PostgreSQL as `novrin-talk-db`, the others as `novrin-talk`. install.sh makes both, each machine picks
+  the numbers, and a restore gives the files to the users of the machine it runs on. An update from a version with
+  fixed numbers stops the services and hands the data over; if it is interrupted, run it again.
 - Synapse, lk-jwt-service and LiveKit's API are published on 127.0.0.1 only. PostgreSQL is not published.
 - The containers' network has no way out. lk-jwt-service looks up any server name a caller gives it, and
   this keeps it from reaching the internet or the home network. On this machine, the firewalld policy

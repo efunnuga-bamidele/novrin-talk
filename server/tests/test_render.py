@@ -1,13 +1,16 @@
 """Quick checks: no containers and no root. The live checks are in e2e.py."""
+import errno
 import json
 import os
 import re
 import stat
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import module_from_spec, spec_from_loader
 from io import StringIO
 from pathlib import Path
@@ -18,9 +21,21 @@ SERVER = Path(__file__).resolve().parents[1]
 NAME = "talk.example.org"
 
 
+IDS = ("--set", "UID=971", "--set", "GID=972", "--set", "DB_UID=973", "--set", "DB_GID=974")
+WATCH = []  # called with (event, args); an audit hook cannot be taken out again
+sys.addaudithook(lambda event, args: WATCH and WATCH[0](event, args))
+
+
+def load():
+    loader = SourceFileLoader("talk_admin", str(SERVER / "bin/talk-admin"))
+    module = module_from_spec(spec_from_loader("talk_admin", loader))
+    loader.exec_module(module)
+    return module
+
+
 def render(out, *extra, name=NAME):
     return subprocess.run(["python3", SERVER / "render.py", "--server-name", name, "--secrets", out / "secrets",
-                           "--out", out / "out", *extra], capture_output=True, text=True)
+                           "--out", out / "out", *IDS, *extra], capture_output=True, text=True)
 
 
 class Render(unittest.TestCase):
@@ -103,7 +118,7 @@ class Render(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn("DropCapability=all", lines)
                 self.assertIn("NoNewPrivileges=true", lines)
-                self.assertRegex("\n".join(lines), r"(?m)^User=[1-9]\d*:[1-9]\d*$")
+                self.assertIn("User=973:974" if "postgres" in name else "User=971:972", lines)
                 self.assertFalse([l for l in lines if l.startswith("AddCapability")])
 
     def test_bad_names_are_refused(self):
@@ -156,6 +171,110 @@ class Render(unittest.TestCase):
         self.assertLess(int(policy.get("priority")), 0)  # before the zones: Podman's networks are in "trusted"
 
 
+class Backup(unittest.TestCase):
+    """What a Synapse that was taken over, or just works on, does to its media folder during a backup."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(WATCH.clear)
+        self.dir, self.module = Path(tmp.name), load()
+        self.module.STATE, self.module.SECRETS = self.dir / "state", self.dir / "state/secrets"
+        self.module.server_name = lambda: NAME
+        self.media = self.dir / "state/synapse/media_store"
+        self.file = self.media / "local_content/aa/one"
+        self.file.parent.mkdir(parents=True)
+        self.file.write_bytes(b"photo")
+        self.module.SECRETS.mkdir()
+        for name in self.module.SECRET_FILES:
+            (self.module.SECRETS / name).write_text("ours")
+        self.outside = self.dir / "outside"
+        (self.outside / "aa").mkdir(parents=True)
+        (self.outside / "aa/one").write_text("SECRET")
+        self.during_dump = lambda: None
+
+    def backup(self):
+        self.module.postgres = lambda *_, stdout: (stdout.write(b"dump"), self.during_dump())
+        with redirect_stderr(StringIO()) as said:
+            self.module.write_archive(self.dir / "talk.tar")
+        self.assertFalse((self.dir / "state/.backup").exists())
+        with tarfile.open(self.dir / "talk.tar") as tar:
+            self.assertFalse([i.name for i in tar if not (i.isfile() or i.isdir())])
+            return {i.name.removeprefix("media_store/"): tar.extractfile(i).read() for i in tar
+                    if i.isfile() and i.name.startswith("media_store/")}, said.getvalue()
+
+    def test_links_are_left_out(self):
+        (self.media / "file").symlink_to(self.outside / "aa/one")
+        (self.media / "folder").symlink_to(self.outside)
+        os.mkfifo(self.media / "fifo")
+        found, said = self.backup()
+        self.assertEqual(found, {"local_content/aa/one": b"photo"})
+        self.assertIn("left out 3", said)
+
+    def test_a_folder_swapped_for_a_link(self):
+        for when in (("os.listdir", "os.scandir"), ("open",)):
+            with self.subTest(when):
+                folder, away = self.media / "local_content", self.media.parent / "away"
+
+                def swap(event, args):
+                    if event not in when:
+                        return
+                    name = os.readlink(f"/proc/self/fd/{args[0]}") if isinstance(args[0], int) else str(args[0])
+                    if name.endswith("local_content"):
+                        WATCH.clear()
+                        folder.rename(away)
+                        folder.symlink_to(self.outside)
+                WATCH.append(swap)
+                found, _ = self.backup()
+                self.assertTrue(folder.is_symlink())  # the attack did happen
+                self.assertNotIn(b"SECRET", found.values())
+                folder.unlink()
+                away.rename(folder)
+
+    def test_media_deleted_or_added_during_the_dump(self):
+        self.during_dump = lambda: (self.file.unlink(), (self.media / "new").write_bytes(b"later"))
+        self.assertEqual(self.backup()[0], {"local_content/aa/one": b"photo", "new": b"later"})
+
+    def test_media_that_changes_while_it_is_copied(self):
+        for size in (2, 9):
+            with self.subTest(size):
+                self.file.write_bytes(b"photo")
+                real = tarfile.TarFile.addfile
+
+                def addfile(tar, info, file=None):
+                    if info.name.endswith("aa/one"):
+                        os.truncate(self.file, size)
+                    return real(tar, info, file)
+                with mock.patch.object(tarfile.TarFile, "addfile", addfile):
+                    self.assertEqual(self.backup()[0], {"local_content/aa/one": b"photo"[:size].ljust(5, b"\0")})
+
+    def test_media_on_a_disk_of_its_own(self):
+        with mock.patch("os.link", side_effect=OSError(errno.EXDEV, "")):
+            self.assertEqual(self.backup()[0], {"local_content/aa/one": b"photo"})
+
+    def test_data_changes_hands_and_can_be_resumed(self):
+        """Links are not followed, and the folder itself goes last: it says whether everything is done."""
+        (self.dir / "state/postgres").mkdir()
+        (self.media / "link").symlink_to(self.outside / "aa/one")
+        done, real = [], os.chown
+        for fail in (True, False):
+            def chown(name, uid, gid, *, dir_fd, follow_symlinks):
+                self.assertFalse(follow_symlinks)
+                done.append((name, uid, gid))
+                if fail and name == "media_store":
+                    raise KeyboardInterrupt
+            top = lambda fd, uid, gid: done.append((os.readlink(f"/proc/self/fd/{fd}").rpartition("/")[2], uid, gid))
+            with mock.patch("os.chown", chown), mock.patch("os.fchown", top), mock.patch("os.sync"):
+                try:
+                    self.module.cmd_own(mock.Mock(talk="971:972", db="973:974"))
+                except KeyboardInterrupt:
+                    self.assertNotIn("synapse", [d[0] for d in done])
+                    done.clear()
+        self.assertEqual(done[0], ("postgres", 973, 974))
+        self.assertEqual(done[-1], ("synapse", 971, 972))
+        self.assertEqual({d[0] for d in done}, {"postgres", "one", "aa", "local_content", "link", "media_store", "synapse"})
+
+
 class Install(unittest.TestCase):
     """install.sh in a scratch folder, with stand-ins for the programs that would change the machine."""
 
@@ -182,7 +301,63 @@ class Install(unittest.TestCase):
         # install(1) without the owner, which needs root; talk-admin is not run for real.
         self.stub("install", 'n=; for a; do shift; case $n in 1) n=; continue;; esac; case $a in -o|-g) n=1; continue;; esac; '
                   'set -- "$@" "$a"; done; /usr/bin/install "$@"; for last; do :; done; '
-                  'case $last in */talk-admin) printf "#!/bin/sh\\n" >"$last";; esac')
+                  f'case $last in */talk-admin) printf "#!/bin/sh\\necho talk-admin \\$* >>{self.calls}\\n" >"$last";; esac')
+        # The machine's users, and who owns the two data folders.
+        self.users, self.owners = Path(tmp.name) / "users", Path(tmp.name) / "owners"
+        self.users.write_text("systemd-network:x:991:991:\npolkitd:x:999:999:\n")
+        self.owners.mkdir()
+        self.own("971:972", "973:974")
+        self.stub("getent", f'grep -E "^$2:|^[^:]*:x:([0-9]+:)?$2:" "{self.users}" | if [ $1 = group ]; then '
+                  "awk -F: -v q=$2 '$1 == q || $4 == q {print $1\":x:\"$4\":\"}'; else awk -F: -v q=$2 '$1 == q || $3 == q'; fi | grep .; exit $?")
+        self.stub("systemd-sysusers", f'grep -q "^u novrin-talk " "$1" && echo novrin-talk:x:971:972: >>"{self.users}"; '
+                  f'grep -q "^u novrin-talk-db " "$1" && echo novrin-talk-db:x:973:974: >>"{self.users}"')
+        self.stub("userdel", f'sed -i "/^$1:/d" "{self.users}"')
+        self.stub("stat", f'[ "$2" != %u:%g ] || exec cat "{self.owners}/${{3##*/}}"; exec /usr/bin/stat "$@"')
+
+    def own(self, talk, db):
+        (self.owners / "synapse").write_text(talk)
+        (self.owners / "postgres").write_text(db)
+
+    def test_containers_get_users_of_their_own(self):
+        self.assertEqual(self.install("--server-name", NAME, "--dry-run").returncode, 0)
+        self.assertNotIn("novrin-talk", self.users.read_text())
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        units = self.root / "etc/containers/systemd"
+        for part, user in (("synapse", "971:972"), ("livekit", "971:972"), ("lkjwt", "971:972"), ("postgres", "973:974")):
+            self.assertIn(f"\nUser={user}\n", (units / f"novrin-talk-{part}.container").read_text())
+        self.assertNotIn("talk-admin own", self.calls.read_text())
+        self.assertEqual(self.install("--uninstall").returncode, 0)
+        self.assertIn("novrin-talk-db", self.users.read_text())
+        self.assertEqual(self.install("--uninstall", "--delete-data", answer=NAME + "\n").returncode, 0)
+        self.assertEqual(self.users.read_text(), "systemd-network:x:991:991:\npolkitd:x:999:999:\n")
+
+    def test_users_that_were_there_stay(self):
+        ours = self.users.read_text() + "novrin-talk:x:961:961:\n"
+        self.users.write_text(ours)
+        self.own("961:961", "973:974")
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        self.assertEqual(self.install("--uninstall", "--delete-data", answer=NAME + "\n").returncode, 0)
+        self.assertEqual(self.users.read_text(), ours)
+
+    def test_unsuitable_users_are_refused(self):
+        before = self.tree()
+        for line in ("novrin-talk:x:1000:1000:", "novrin-talk:x:991:991:", "novrin-talk:x:0:0:"):
+            with self.subTest(line):
+                self.users.write_text("systemd-network:x:991:991:\n" + line + "\n")
+                self.assertIn("ids of its own", self.install("--server-name", NAME).stderr)
+                self.assertEqual(self.tree(), before)
+
+    def test_an_older_install_changes_hands_while_stopped(self):
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        self.own("991:991", "999:999")
+        self.calls.write_text("")
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        calls = self.calls.read_text()
+        order = [calls.index(c) for c in ("systemctl stop novrin-talk-postgres", "systemctl stop novrin-talk-lkjwt",
+                                          "talk-admin own 971:972 973:974", "systemctl restart novrin-talk-postgres")]
+        self.assertEqual(order, sorted(order))
 
     def stub(self, tool, body):
         path = self.bin / tool

@@ -58,10 +58,11 @@ def curl(path, *args, port=PUBLIC, sni=NAME, host=None, data=None, token=None):
 
 
 class Stack:
-    def __init__(self, base):
+    def __init__(self, base, ids):
         self.base = base
         self.state, self.conf = base / "state", base / "conf"
         run(SERVER / "render.py", "--server-name", NAME, "--secrets", self.state / "secrets", "--out", base / "out",
+            *(a for kv in zip(("UID", "GID", "DB_UID", "DB_GID"), ids) for a in ("--set", "%s=%s" % kv)),
             *(a for kv in {
                 "PREFIX": P, "STATE": self.state, "SECRETS": self.state / "secrets", "CONF": self.conf,
                 "LOG": "/logs/login.log", "SUBNET": "10.189.41", "PUBLIC_PORT": 8443, "HOME_PORT": 8444, "INNER_PORT": 443, "SYNAPSE_PORT": SYNAPSE,
@@ -78,9 +79,9 @@ class Stack:
         for name in ("postgres", "synapse", "logs"):
             (self.state / name).mkdir()
         # As install.sh does; "podman unshare" is root as far as the containers' user ids go.
-        run("podman", "unshare", "chown", "-R", "991:991", self.state / "synapse",
+        run("podman", "unshare", "chown", "-R", "%s:%s" % ids[:2], self.state / "synapse",
             *(self.state / "secrets" / n for n in ("synapse.yaml", "lkjwt.yaml", "livekit.keys")))
-        run("podman", "unshare", "chown", "999:999", self.state / "postgres")
+        run("podman", "unshare", "chown", "%s:%s" % ids[2:], self.state / "postgres")
         # A small quota, to see it work.
         config = self.conf / "synapse/homeserver.yaml"
         config.write_text(config.read_text().replace("max_size: 5G", "max_size: 20M"))
@@ -390,7 +391,7 @@ def restore_over(stack, base, archive, password):
 
 def main():
     base = Path(tempfile.mkdtemp(prefix=f"{P}-", dir=os.environ.get("TALK_TEST_DIR")))
-    stacks = [Stack(base / "one"), Stack(base / "two")] if not (base / "one").mkdir() and not (base / "two").mkdir() else []
+    stacks = [Stack(base / "one", (971, 972, 973, 974)), Stack(base / "two", (961, 962, 963, 964))] if not (base / "one").mkdir() and not (base / "two").mkdir() else []
     one, two = stacks
     try:
         one.up()
@@ -485,6 +486,9 @@ def main():
         status, body = login("ann", password)
         check(status == 200, "after restore, the same user logs in", body)
         check(download(json.loads(body)["access_token"]) == (200, JPEG.decode("latin-1")), "after restore, the media bytes match")
+        owners = run("podman", "unshare", "find", two.state / "synapse", *(two.state / "secrets" / n for n in ("synapse.yaml", "lkjwt.yaml", "livekit.keys")),
+                     "-printf", "%U:%G\n").stdout.split()
+        check(set(owners) == {"961:962"}, "a restore gives the files to this machine's user", set(owners))
         check("used" in two.admin("invites").stdout, "after restore, talk-admin still works")
         restore_over(two, base, archive, password)
         print("PASS")

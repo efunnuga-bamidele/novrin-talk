@@ -14,6 +14,7 @@ Passwords are asked for, or made and shown once with --generate; never given on 
 """
 import argparse
 import errno
+import fcntl
 import getpass
 import hashlib
 import hmac
@@ -24,6 +25,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import string
 import subprocess
 import sys
@@ -129,6 +131,44 @@ def cmd_setup(_):
         private_file(SECRETS / "admin_token", token.encode() + b"\n")
 
 
+def open_folder(name, parent=None):
+    """Open a folder itself, never what a link points to."""
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
+def hand_over(folder, old, uid, gid):
+    """Give everything beneath the open FOLDER, which belonged to OLD, to another user."""
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            seen = entry.stat(follow_symlinks=False)
+            if entry.is_dir(follow_symlinks=False):
+                inner = open_folder(entry.name, folder)
+                try:
+                    hand_over(inner, old, uid, gid)
+                finally:
+                    os.close(inner)
+            elif seen.st_nlink > 1 and seen.st_uid != old:
+                continue  # somebody else's file that got a second name here
+            os.chown(entry.name, uid, gid, dir_fd=folder, follow_symlinks=False)
+
+
+def cmd_own(args):
+    """Used by install.sh while the services are stopped: the data folders go to the containers' users.
+
+    The folder itself goes last. Until then PostgreSQL refuses to start on it, and the next run does it again."""
+    for name, ids in (("postgres", args.db), ("synapse", args.talk)):
+        uid, gid = map(int, ids.split(":"))
+        folder = open_folder(STATE / name)
+        try:
+            seen = os.fstat(folder)
+            if (seen.st_uid, seen.st_gid) != (uid, gid):
+                hand_over(folder, seen.st_uid, uid, gid)
+                os.sync()
+                os.fchown(folder, uid, gid)
+        finally:
+            os.close(folder)
+
+
 def cmd_invite(args):
     if args.uses < 1 or args.days < 1:
         die("--uses and --days must be at least 1")
@@ -214,16 +254,141 @@ def synapse_up():
     return False
 
 
+class Exactly:
+    """A file that always has the bytes asked for: what was cut off meanwhile is read as zeros."""
+
+    def __init__(self, file):
+        self.file = file
+
+    def read(self, size):
+        return self.file.read(size).ljust(size, b"\0")
+
+
+def open_file(name, parent=None):
+    """Open a regular file for reading; None if it is a link or anything else."""
+    try:
+        file = os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), "rb")
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENXIO):  # a link, a socket
+            return None
+        raise
+    if stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        return file
+    file.close()
+    return None
+
+
+def copy(name, source, target):
+    """For media on a disk of its own, where a second name is not possible."""
+    file = open_file(name, source)
+    if not file:
+        return 1
+    with file, open(name, "xb", opener=lambda path, flags: os.open(path, flags, 0o600, dir_fd=target)) as f:
+        left = os.fstat(file.fileno()).st_size
+        while left > 0 and (data := file.read(min(left, 1 << 20))):
+            left -= f.write(data)
+    return 0
+
+
+def pin(source, target, depth=0):
+    """Give every file beneath the open folder SOURCE a second name in TARGET, a folder only root can enter: there it
+    stays when Synapse deletes it. Synapse can change SOURCE meanwhile, so everything is opened from the folder it is
+    in, without following links. Returns how many entries were left out."""
+    left_out = 0
+    with os.scandir(source) as entries:
+        for entry in entries:
+            folders = []
+            try:
+                if entry.is_dir(follow_symlinks=False) and depth < 16:  # Synapse uses 6
+                    folders.append(open_folder(entry.name, source))
+                    try:
+                        os.mkdir(entry.name, 0o700, dir_fd=target)
+                    except FileExistsError:
+                        pass
+                    folders.append(open_folder(entry.name, target))
+                    left_out += pin(*folders, depth + 1)
+                elif entry.is_file(follow_symlinks=False):
+                    try:
+                        os.link(entry.name, entry.name, src_dir_fd=source, dst_dir_fd=target, follow_symlinks=False)
+                    except OSError as error:
+                        if error.errno != errno.EXDEV:
+                            raise
+                        left_out += copy(entry.name, source, target)
+                else:
+                    left_out += 1
+            except (FileNotFoundError, FileExistsError):
+                pass  # deleted meanwhile, or pinned the first time
+            except OSError as error:
+                if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                left_out += 1  # a link took its place meanwhile
+            finally:
+                for folder in folders:
+                    os.close(folder)
+    return left_out
+
+
+def pin_media(pinned):
+    folders = [open_folder(pinned), open_folder(STATE / "synapse")]
+    try:
+        folders.append(open_folder("media_store", folders[1]))
+        return pin(folders[2], folders[0])
+    except FileNotFoundError:
+        return 0  # nothing uploaded yet
+    finally:
+        for folder in folders:
+            os.close(folder)
+
+
+def add_media(tar, pinned):
+    left_out = 0
+    for folder, folders, names in os.walk(pinned):
+        folders.sort()
+        for name in sorted(names):
+            path = Path(folder, name)
+            file = open_file(path)
+            if not file:
+                left_out += 1
+                continue
+            with file:
+                info = tarfile.TarInfo(str("media_store" / path.relative_to(pinned)))
+                seen = os.fstat(file.fileno())
+                info.size, info.mtime, info.mode = seen.st_size, int(seen.st_mtime), 0o600
+                tar.addfile(info, Exactly(file))
+    return left_out
+
+
 def write_archive(target):
+    lock, pinned = open_folder(STATE), STATE / ".backup"
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("another backup is running")
+        try:
+            if pinned.exists():  # from one that was cut off
+                shutil.rmtree(pinned)
+            pinned.mkdir(mode=0o700)
+            pack(target, pinned)
+        finally:
+            shutil.rmtree(pinned, ignore_errors=True)
+    finally:
+        os.close(lock)
+
+
+def pack(target, pinned):
     partial = target.with_name(f".{target.name}.partial")
     dump = target.with_name(f".{target.name}.db")
     for leftover in (partial, dump):
         leftover.unlink(missing_ok=True)
     private = lambda path, flags: os.open(path, flags | os.O_EXCL, 0o600)
     try:
-        # The database first: media that arrives meanwhile is extra, never missing.
+        # The archive gets the media that is there now, even if Synapse deletes it during the dump, and what arrives
+        # until the dump is done. So it has what the dump names; more does no harm.
+        pin_media(pinned)
         with open(dump, "wb", opener=private) as f:
             postgres("pg_dump", "-U", "synapse", "-Fc", "synapse", stdout=f)
+        left_out = pin_media(pinned)
         with open(partial, "wb", opener=private) as f, tarfile.open(fileobj=f, mode="w|") as tar:
             manifest = json.dumps({"format": 1, "server_name": server_name()}).encode()
             info = tarfile.TarInfo("manifest.json")
@@ -232,11 +397,12 @@ def write_archive(target):
             tar.add(dump, "db.dump")
             for name in SECRET_FILES:
                 tar.add(SECRETS / name, f"secrets/{name}")
-            media = STATE / "synapse/media_store"
-            if media.exists():
-                tar.add(media, "media_store")
+            left_out += add_media(tar, pinned)
             f.flush()
         partial.rename(target)
+        if left_out:
+            print(f"talk-admin: left out {left_out} thing(s) in Synapse's media folder that are not files. Synapse makes no "
+                  "links there: somebody may have broken into it.", file=sys.stderr)
     finally:
         partial.unlink(missing_ok=True)
         dump.unlink(missing_ok=True)
@@ -378,6 +544,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
     sub.add_parser("setup")
+    p = sub.add_parser("own")
+    p.add_argument("talk", metavar="UID:GID")
+    p.add_argument("db", metavar="UID:GID")
     p = sub.add_parser("invite")
     p.add_argument("--uses", type=int, default=1)
     p.add_argument("--days", type=int, default=7)

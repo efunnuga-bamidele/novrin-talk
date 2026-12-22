@@ -6,7 +6,8 @@ Usage: render.py --server-name NAME --secrets DIR --out DIR [--set KEY=VALUE ...
 Writes OUT/quadlets, OUT/conf (goes to /etc/novrin-talk), OUT/novrin-talk.caddyfile and the firewall
 policy OUT/novrin-talk-policy.xml. Creates the secrets that are missing in the secrets
 directory, mode 0600, and never changes the value of one that exists.
---set overrides a value of DEFAULTS; the tests use it, install.sh does not.
+--set gives the containers' user ids (UID, GID, DB_UID, DB_GID), which differ from machine to machine and have no
+default. It also overrides a value of DEFAULTS, for the tests.
 """
 import argparse
 import base64
@@ -24,7 +25,6 @@ DEFAULTS = {
     "CONF": "/etc/novrin-talk",
     "LOG": "/var/log/caddy/novrin-talk/novrin-talk-login.log",
     "SUBNET": "10.189.40",
-    "UID": "991",
     "PUBLIC_PORT": "8443",
     "HOME_PORT": "443",
     "INNER_PORT": "8009",  # free on Novrin Server, and SELinux lets Caddy take it
@@ -41,6 +41,7 @@ DEFAULTS = {
     "JWT_UPSTREAM": "127.0.0.1:@JWT_PORT@",
     "LIVEKIT_UPSTREAM": "127.0.0.1:@LIVEKIT_PORT@",
 }
+IDS = ("UID", "GID", "DB_UID", "DB_GID")
 LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 
 
@@ -111,9 +112,12 @@ def main():
     values = dict(DEFAULTS, SERVER_NAME=args.server_name)
     for item in args.set:
         key, _, value = item.partition("=")
-        if key not in DEFAULTS:
+        if key not in DEFAULTS and key not in IDS:
             sys.exit(f"render.py: unknown setting {key}")
         values[key] = value
+    for key in IDS:
+        if not re.fullmatch(r"[1-9][0-9]*", values.get(key, "")):
+            sys.exit(f"render.py: --set {key}=NUMBER is needed, and not 0")
     write_secrets(args.secrets, values)
     out = args.out
     targets = {HERE / "quadlets" / p.name: out / "quadlets" / p.name for p in (HERE / "quadlets").iterdir()}
