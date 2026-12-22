@@ -7,7 +7,12 @@ export 'tokens.dart';
 
 /// The app theme for one style and brightness. The full palette is on the
 /// theme as [TalkTokens]; read it with `context.talk`.
-ThemeData talkTheme(TalkStyle style, Brightness brightness) {
+/// With [reduceMotion], pages change at once and touches leave no ripple.
+ThemeData talkTheme(
+  TalkStyle style,
+  Brightness brightness, {
+  bool reduceMotion = false,
+}) {
   final t = TalkTokens.of(style, brightness);
   final scheme =
       ColorScheme.fromSeed(
@@ -141,6 +146,15 @@ ThemeData talkTheme(TalkStyle style, Brightness brightness) {
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
     ),
+    splashFactory: reduceMotion ? NoSplash.splashFactory : null,
+    pageTransitionsTheme: reduceMotion
+        ? PageTransitionsTheme(
+            builders: {
+              for (final platform in TargetPlatform.values)
+                platform: const _NoTransition(),
+            },
+          )
+        : null,
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       backgroundColor: t.sheet,
@@ -148,4 +162,23 @@ ThemeData talkTheme(TalkStyle style, Brightness brightness) {
       shape: controlShape,
     ),
   );
+}
+
+class _NoTransition extends PageTransitionsBuilder {
+  const _NoTransition();
+
+  @override
+  Duration get transitionDuration => Duration.zero;
+
+  @override
+  Duration get reverseTransitionDuration => Duration.zero;
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) => child;
 }

@@ -26,8 +26,19 @@ class TalkApp extends ConsumerWidget {
     final settings = ref.watch(settingsProvider);
     return MaterialApp(
       title: 'Novrin Talk',
-      theme: talkTheme(settings.style, Brightness.light),
-      darkTheme: talkTheme(settings.style, Brightness.dark),
+      theme: talkTheme(
+        settings.style,
+        Brightness.light,
+        reduceMotion: settings.reduceMotion,
+      ),
+      darkTheme: talkTheme(
+        settings.style,
+        Brightness.dark,
+        reduceMotion: settings.reduceMotion,
+      ),
+      themeAnimationDuration: settings.reduceMotion
+          ? Duration.zero
+          : kThemeAnimationDuration,
       themeMode: settings.themeMode,
       // One switch for the whole app: widgets only ask MediaQuery, through
       // TalkMotion, and never need to know about the setting.

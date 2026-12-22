@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:novrin_talk/ui/shell.dart';
@@ -17,7 +18,10 @@ class _HostState extends State<_Host> {
   late var chatOpen = widget.chatOpen;
   var infoOpen = false;
 
+  var chatId = 'a';
+
   void openChat() => setState(() => chatOpen = true);
+  void switchChat(String id) => setState(() => chatId = id);
 
   @override
   Widget build(BuildContext context) => TalkShell(
@@ -28,6 +32,7 @@ class _HostState extends State<_Host> {
         for (var i = 0; i < 60; i++) Text('Row $i'),
       ],
     ),
+    chatId: chatOpen ? chatId : null,
     chat: chatOpen
         ? Column(
             children: [
@@ -50,7 +55,21 @@ class _HostState extends State<_Host> {
             ],
           )
         : null,
-    info: const Column(children: [PaneBackButton(), Text('INFO')]),
+    info: Column(
+      children: [
+        const PaneBackButton(),
+        const Text('INFO'),
+        Expanded(
+          child: ListView(
+            key: const Key('about'),
+            children: [
+              for (var i = 0; i < 90; i++)
+                SizedBox(height: 30, child: Text('Fact $i')),
+            ],
+          ),
+        ),
+      ],
+    ),
     infoOpen: infoOpen,
     onCloseChat: () => setState(() => chatOpen = false),
     onCloseInfo: () => setState(() => infoOpen = false),
@@ -255,6 +274,89 @@ void main() {
         reason: 'still typing at $width by $height',
       );
     }
+  });
+
+  for (final (name, width) in [
+    ('one', 400.0),
+    ('two', 800.0),
+    ('three', 1200.0),
+  ]) {
+    testWidgets('a draft stays with its chat on $name panes', (tester) async {
+      await open(tester, width, chatOpen: true);
+      await tester.enterText(find.byType(TextField), 'for A only');
+      tester.state<_HostState>(find.byType(_Host)).switchChat('b');
+      await tester.pumpAndSettle();
+      expect(find.text('for A only', skipOffstage: false), findsNothing);
+    });
+  }
+
+  testWidgets('info keeps its place for the same chat only', (tester) async {
+    ScrollPosition about() => tester
+        .state<ScrollableState>(
+          find.descendant(
+            of: find.byKey(const Key('about'), skipOffstage: false),
+            matching: find.byType(Scrollable, skipOffstage: false),
+            skipOffstage: false,
+          ),
+        )
+        .position;
+    Future<void> showInfo() async {
+      await tester.tap(find.text('Open info'));
+      await tester.pumpAndSettle();
+    }
+
+    await open(tester, 400, chatOpen: true);
+    await showInfo();
+    about().jumpTo(600);
+    await tester.pump();
+
+    await systemBack(tester);
+    await showInfo();
+    expect(about().pixels, 600, reason: 'hidden and shown');
+    for (final (width, height) in [(860.0, 400.0), (400.0, 860.0)]) {
+      await resize(tester, width, height);
+      expect(about().pixels, 600, reason: 'rotated to $width by $height');
+    }
+
+    tester.state<_HostState>(find.byType(_Host)).switchChat('b');
+    await tester.pumpAndSettle();
+    expect(about().pixels, 0, reason: 'another chat');
+  });
+
+  testWidgets('Tab finishes one pane before the next', (tester) async {
+    addTearDown(tester.view.reset);
+    Widget pane(String name) => Column(
+      children: [
+        for (var i = 0; i < 3; i++)
+          TextButton(
+            focusNode: FocusNode(debugLabel: '$name$i'),
+            onPressed: () {},
+            child: Text('$name$i'),
+          ),
+      ],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: talkTheme(TalkStyle.navyTeal, Brightness.dark),
+        home: TalkShell(
+          list: pane('list'),
+          chatId: 'a',
+          chat: pane('chat'),
+          info: pane('info'),
+        ),
+      ),
+    );
+    await resize(tester, 1200);
+    final visited = <String?>[];
+    for (var i = 0; i < 9; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      visited.add(FocusManager.instance.primaryFocus?.debugLabel);
+    }
+    expect(visited, [
+      for (final name in ['list', 'chat', 'info'])
+        for (var i = 0; i < 3; i++) '$name$i',
+    ]);
   });
 
   testWidgets('a covered pane takes no focus and draws no frames', (

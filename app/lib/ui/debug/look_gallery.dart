@@ -32,6 +32,7 @@ class _LookGalleryState extends State<LookGallery> {
   @override
   Widget build(BuildContext context) => TalkShell(
     list: _List(onOpen: () => setState(() => _chatOpen = true)),
+    chatId: _chatOpen ? 'marlow' : null,
     chat: _chatOpen
         ? _Chat(onInfo: () => setState(() => _infoOpen = !_infoOpen))
         : null,
@@ -115,21 +116,25 @@ class _Stack extends StatelessWidget {
   final List<String> names;
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 30 + 20.0 * (names.length - 1),
-    height: 30,
-    child: Stack(
-      children: [
-        for (final (i, name) in names.indexed)
-          PositionedDirectional(
-            start: 20.0 * i,
-            child: TalkAvatar(
-              userId: _id(name.toLowerCase()),
-              name: name,
-              size: 30,
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    label: names.join(', '),
+    child: SizedBox(
+      width: 30 + 20.0 * (names.length - 1),
+      height: 30,
+      child: Stack(
+        children: [
+          for (final (i, name) in names.indexed)
+            PositionedDirectional(
+              start: 20.0 * i,
+              child: TalkAvatar(
+                userId: _id(name.toLowerCase()),
+                name: name,
+                size: 30,
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     ),
   );
 }
@@ -182,57 +187,73 @@ class _List extends ConsumerWidget {
       onTap: onOpen,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-        child: Row(
-          children: [
-            face,
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: text.titleMedium,
-                  ),
-                  Row(
+        // With large text in a narrow pane there is no room for the time at
+        // the side, so it goes under the preview.
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final below = _tight(context, constraints.maxWidth, 150);
+            final when = Text(time, style: text.bodySmall);
+            return Row(
+              children: [
+                face,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (tick != null) ...[
-                        TickArc(tick, width: 26),
-                        const SizedBox(width: 6),
-                      ],
-                      Expanded(
-                        child: Text(
-                          preview,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: tick == Tick.failed
-                              ? text.bodyMedium!.copyWith(
-                                  color: t.dangerText,
-                                  fontWeight: FontWeight.w600,
-                                )
-                              : text.bodyMedium,
-                        ),
+                      Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: text.titleMedium,
                       ),
+                      Row(
+                        children: [
+                          if (tick != null) ...[
+                            TickArc(tick, width: 26),
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
+                            child: Text(
+                              preview,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: tick == Tick.failed
+                                  ? text.bodyMedium!.copyWith(
+                                      color: t.dangerText,
+                                      fontWeight: FontWeight.w600,
+                                    )
+                                  : text.bodyMedium,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (below)
+                        Wrap(
+                          spacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [when, if (unread > 0) _Count('$unread')],
+                        ),
+                    ],
+                  ),
+                ),
+                if (!below) ...[
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      when,
+                      // Keeps the time level with the name when there is no count.
+                      if (unread > 0)
+                        _Count('$unread')
+                      else
+                        const SizedBox(height: 22),
                     ],
                   ),
                 ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(time, style: text.bodySmall),
-                // Keeps the time level with the name when there is no count.
-                if (unread > 0)
-                  _Count('$unread')
-                else
-                  const SizedBox(height: 22),
               ],
-            ),
-          ],
+            );
+          },
         ),
       ),
     );

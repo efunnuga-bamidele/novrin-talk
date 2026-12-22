@@ -564,20 +564,26 @@ class MessageBubble extends StatelessWidget {
   const MessageBubble.mine({super.key, required this.child})
     : mine = true,
       senderId = null,
-      senderName = null;
+      senderName = null,
+      showName = false;
 
-  /// A message from somebody else. Leave out [senderName] when the chat has
-  /// only one other person in it.
+  /// A message from somebody else. Turn [showName] off when the chat has only
+  /// one other person in it; screen readers hear [senderName] either way.
   const MessageBubble.theirs({
     super.key,
     required String this.senderId,
-    this.senderName,
+    required String this.senderName,
+    this.showName = true,
     required this.child,
   }) : mine = false;
+
+  /// What screen readers call the sender of [MessageBubble.mine].
+  static const String you = 'You';
 
   final bool mine;
   final String? senderId;
   final String? senderName;
+  final bool showName;
   final Widget child;
 
   @override
@@ -587,49 +593,58 @@ class MessageBubble extends StatelessWidget {
     final color = mine ? Colors.white : t.text;
     const round = Radius.circular(TalkRadii.bubble);
     const tail = Radius.circular(TalkRadii.bubbleTail);
-    return DecoratedBox(
-      decoration: SurfaceDecoration(
-        borderRadius: BorderRadiusDirectional.only(
-          topStart: mine ? round : tail,
-          topEnd: mine ? tail : round,
-          bottomStart: round,
-          bottomEnd: round,
+    // Sides and colours say who sent it only to those who can see them.
+    return Semantics(
+      container: true,
+      label: senderName ?? you,
+      child: DecoratedBox(
+        decoration: SurfaceDecoration(
+          borderRadius: BorderRadiusDirectional.only(
+            topStart: mine ? round : tail,
+            topEnd: mine ? tail : round,
+            bottomStart: round,
+            bottomEnd: round,
+          ),
+          gradient: mine ? t.mineFill : t.theirsFill,
+          borderTop: mine ? const Color(0x5CFFFFFF) : null,
+          border: mine ? const Color(0x33FFFFFF) : t.glassBorder,
+          shadows: mine
+              ? [
+                  BoxShadow(
+                    color: t.halo0.withValues(alpha: .9),
+                    offset: const Offset(0, 14),
+                    blurRadius: 28,
+                    spreadRadius: -18,
+                  ),
+                ]
+              : SurfaceDecoration.glassShadows(t),
         ),
-        gradient: mine ? t.mineFill : t.theirsFill,
-        borderTop: mine ? const Color(0x5CFFFFFF) : null,
-        border: mine ? const Color(0x33FFFFFF) : t.glassBorder,
-        shadows: mine
-            ? [
-                BoxShadow(
-                  color: t.halo0.withValues(alpha: .9),
-                  offset: const Offset(0, 14),
-                  blurRadius: 28,
-                  spreadRadius: -18,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(13, 9, 13, 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (showName)
+                ExcludeSemantics(
+                  child: Text(
+                    senderName!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.titleSmall!.copyWith(
+                      color: t.nameColor(senderId!),
+                    ),
+                  ),
                 ),
-              ]
-            : SurfaceDecoration.glassShadows(t),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(13, 9, 13, 10),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (senderName case final name?)
-              Text(
-                name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: text.titleSmall!.copyWith(color: t.nameColor(senderId!)),
+              IconTheme.merge(
+                data: IconThemeData(color: color),
+                child: DefaultTextStyle.merge(
+                  style: text.bodyLarge!.copyWith(color: color),
+                  child: child,
+                ),
               ),
-            IconTheme.merge(
-              data: IconThemeData(color: color),
-              child: DefaultTextStyle.merge(
-                style: text.bodyLarge!.copyWith(color: color),
-                child: child,
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

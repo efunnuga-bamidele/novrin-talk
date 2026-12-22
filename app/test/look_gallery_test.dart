@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:novrin_talk/ui/debug/look_gallery.dart';
@@ -41,26 +43,61 @@ void main() {
     ]) {
       await open(tester, size, scale: 2);
       expect(tester.takeException(), isNull, reason: 'list at $size');
-      Future<void> scrollThrough(Finder within) async {
-        for (var i = 0; i < 6; i++) {
-          await tester.drag(within, const Offset(0, -400), warnIfMissed: false);
-          await tester.pumpAndSettle();
-          expect(tester.takeException(), isNull, reason: 'at $size');
+
+      /// Takes every scrollable on screen to its end, a page at a time so
+      /// that everything in it gets built.
+      Future<void> scrollThrough(String screen) async {
+        final found = find.byType(Scrollable).evaluate().length;
+        expect(found, isPositive, reason: '$screen at $size');
+        for (var i = 0; i < found; i++) {
+          final position = tester
+              .state<ScrollableState>(find.byType(Scrollable).at(i))
+              .position;
+          while (position.pixels < position.maxScrollExtent) {
+            position.jumpTo(
+              min(
+                position.pixels + position.viewportDimension / 2,
+                position.maxScrollExtent,
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(tester.takeException(), isNull, reason: '$screen at $size');
+          }
         }
       }
+
+      await scrollThrough('list');
+      // The hero scrolled away with the list; go back to it.
+      for (final list in tester.stateList<ScrollableState>(
+        find.byType(Scrollable),
+      )) {
+        list.position.jumpTo(0);
+      }
+      await tester.pumpAndSettle();
 
       final hero = find.text('Marlow family').hitTestable().first;
       await tester.tap(hero);
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull, reason: 'chat at $size');
+      await scrollThrough('chat');
       if (find.text('About this chat').hitTestable().evaluate().isEmpty) {
         await tester.tap(find.text('5 people, 3 here now').hitTestable());
         await tester.pumpAndSettle();
       }
       expect(tester.takeException(), isNull, reason: 'info at $size');
-      await scrollThrough(find.byType(ListView).hitTestable().last);
+      await scrollThrough('info');
       await tester.pumpWidget(const SizedBox());
     }
+  });
+
+  testWidgets('avatar stacks say who is in them', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await open(tester, const Size(400, 860));
+    expect(
+      find.bySemanticsLabel(RegExp('Nana, Tobias, Juno, Wren')),
+      findsOneWidget,
+    );
+    semantics.dispose();
   });
 
   testWidgets('comes to rest', (tester) async {

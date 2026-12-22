@@ -123,10 +123,14 @@ void main() {
 
   test('white initials read on every avatar', () {
     for (final (a, b) in TalkTokens.avatarGradients) {
-      expect(
-        contrast(Colors.white, Color.lerp(a, b, .5)!),
-        greaterThanOrEqualTo(4.5),
-      );
+      // The initials cover about this much of the diagonal.
+      for (final at in [.3, .5, .7]) {
+        expect(
+          contrast(Colors.white, Color.lerp(a, b, at)!),
+          greaterThanOrEqualTo(4.5),
+          reason: '$a to $b at $at',
+        );
+      }
     }
   });
 

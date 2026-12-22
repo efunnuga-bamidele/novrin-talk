@@ -13,16 +13,22 @@ class TalkShell extends StatelessWidget {
   const TalkShell({
     super.key,
     required this.list,
+    required this.chatId,
     this.chat,
     this.info,
     this.infoOpen = false,
     this.onCloseChat,
     this.onCloseInfo,
-  });
+  }) : assert((chatId == null) == (chat == null));
 
   final Widget list;
 
-  /// The open chat, or null when none is.
+  /// Which chat is open, or null when none is. [chat] and [info] keep their
+  /// state for as long as this stays the same and start afresh when it
+  /// changes, so a draft never follows into another chat.
+  final String? chatId;
+
+  /// The open chat; null exactly when [chatId] is.
   final Widget? chat;
 
   /// About the open chat. Three panes always show it.
@@ -49,11 +55,12 @@ class TalkShell extends StatelessWidget {
         final width = constraints.maxWidth;
         final one = width < twoPanes;
         final three = width >= threePanes;
-        final hasInfo = chat != null && info != null;
+        final open = chatId != null;
+        final hasInfo = open && info != null;
         final infoCovers = hasInfo && infoOpen && !three;
         final back = infoCovers
             ? onCloseInfo
-            : one && chat != null
+            : one && open
             ? onCloseChat
             : null;
 
@@ -83,7 +90,7 @@ class TalkShell extends StatelessWidget {
                       end: one ? 0 : null,
                       width: one ? null : listWidth,
                       child: _Pane(
-                        visible: three || !(one ? chat != null : infoCovers),
+                        visible: three || !(one ? open : infoCovers),
                         framed: !one,
                         back: null,
                         child: list,
@@ -98,10 +105,12 @@ class TalkShell extends StatelessWidget {
                           ? infoWidth + _gap
                           : 0,
                       child: _Pane(
-                        visible: !one || (chat != null && !infoCovers),
+                        visible: !one || (open && !infoCovers),
                         framed: !one,
                         back: one ? onCloseChat : null,
-                        child: chat ?? const _NoChat(),
+                        child: open
+                            ? KeyedSubtree(key: ValueKey(chatId), child: chat!)
+                            : const _NoChat(),
                       ),
                     ),
                     PositionedDirectional(
@@ -115,8 +124,9 @@ class TalkShell extends StatelessWidget {
                         visible: hasInfo && (three || infoOpen),
                         framed: !one,
                         back: three ? null : onCloseInfo,
-                        child: hasInfo && (three || infoOpen)
-                            ? info!
+                        // Mounted while hidden too, to keep its place.
+                        child: hasInfo
+                            ? KeyedSubtree(key: ValueKey(chatId), child: info!)
                             : const SizedBox(),
                       ),
                     ),
@@ -175,7 +185,10 @@ class _Pane extends StatelessWidget {
                 child: ClipRRect(
                   borderRadius: corners,
                   clipBehavior: framed ? Clip.antiAlias : Clip.none,
-                  child: _PaneBack(back: back, child: child),
+                  // Tab finishes one pane before it goes on to the next.
+                  child: FocusTraversalGroup(
+                    child: _PaneBack(back: back, child: child),
+                  ),
                 ),
               ),
             ),

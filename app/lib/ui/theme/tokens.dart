@@ -283,12 +283,12 @@ class TalkTokens extends ThemeExtension<TalkTokens> {
 
   /// Avatar gradients. White initials sit on their middle.
   static const avatarGradients = [
-    (Color(0xFF6F8CF5), Color(0xFF2F49B8)),
-    (Color(0xFFD67A34), Color(0xFF8C3B0C)),
-    (Color(0xFF3F92C4), Color(0xFF0F527A)),
-    (Color(0xFFB877E0), Color(0xFF6F2BA8)),
-    (Color(0xFFE0708A), Color(0xFF9C2748)),
-    (Color(0xFF239A92), Color(0xFF0A5B5C)),
+    (Color(0xFF657FDF), Color(0xFF2F49B8)),
+    (Color(0xFFC36F2F), Color(0xFF8C3B0C)),
+    (Color(0xFF3D8EBF), Color(0xFF0F527A)),
+    (Color(0xFFAA6ECF), Color(0xFF6F2BA8)),
+    (Color(0xFFCB657D), Color(0xFF9C2748)),
+    (Color(0xFF22948C), Color(0xFF0A5B5C)),
   ];
 
   /// Picks the same slot for the same text on every device and every run,

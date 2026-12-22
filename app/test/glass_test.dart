@@ -98,6 +98,37 @@ void main() {
       );
     });
 
+    testWidgets('screen readers hear who sent each one', (tester) async {
+      final semantics = tester.ensureSemantics();
+      String heard(Widget bubble) =>
+          tester.getSemantics(find.text('Hello')).label;
+      for (final (bubble, sender) in [
+        (const MessageBubble.mine(child: Text('Hello')), 'You'),
+        (
+          const MessageBubble.theirs(
+            senderId: '@juno:x',
+            senderName: 'Juno',
+            child: Text('Hello'),
+          ),
+          'Juno',
+        ),
+        (
+          const MessageBubble.theirs(
+            senderId: '@juno:x',
+            senderName: 'Juno',
+            showName: false,
+            child: Text('Hello'),
+          ),
+          'Juno',
+        ),
+      ]) {
+        await tester.pumpWidget(themed(bubble));
+        expect(heard(bubble), '$sender\nHello');
+      }
+      expect(find.text('Juno'), findsNothing);
+      semantics.dispose();
+    });
+
     testWidgets('mine is the gradient with white text', (tester) async {
       await tester.pumpWidget(
         themed(const MessageBubble.mine(child: Text('Hello'))),
