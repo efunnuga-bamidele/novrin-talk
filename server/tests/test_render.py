@@ -571,6 +571,7 @@ class Install(unittest.TestCase):
         for tool in ("podman", "caddy", "systemctl", "runuser", "firewall-cmd", "fail2ban-client", "ss", "chown",
                      "restorecon"):
             self.stub(tool, "")
+        self.stub("runuser", self.AS_CADDY)
         self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1" = cat ] && exit 1; [ "$2 $3" = "-q fail2ban.service" ] && exit 1')
         self.stub("ip", 'echo "default via 192.0.2.9 dev vpn0 metric 700"; echo "default via 192.0.2.1 dev wlan0 proto dhcp metric 600"')
         self.live = Path(tmp.name) / "live"  # the rules in the running firewall, a file for each policy
@@ -594,6 +595,8 @@ class Install(unittest.TestCase):
                   f'grep -q "^u novrin-talk-db " "$1" && echo novrin-talk-db:x:973:974: >>"{self.users}"')
         self.stub("userdel", f'sed -i "/^$1:/d" "{self.users}"')
         self.stub("stat", f'[ "$2" != %u:%g ] || exec cat "{self.owners}/${{3##*/}}"; exec /usr/bin/stat "$@"')
+
+    AS_CADDY = 'shift 3; [ "$1" = caddy ] || exec "$@"'  # runuser -u caddy -- COMMAND
 
     def backup_does(self, body):
         (self.server / "bin/talk-admin").write_text(f'#!/bin/sh\necho "backup-tool $*" >>"{self.calls}"\n{body}\n')
@@ -903,6 +906,43 @@ class Install(unittest.TestCase):
         self.assertEqual(self.install("--server-name", NAME).returncode, 0)
         self.assertEqual(stat.S_IMODE((self.root / "var/log/caddy").stat().st_mode), 0o750)
 
+    def test_a_link_in_caddys_log_folder_is_refused(self):
+        """Caddy can write there. Root would give the folder behind the link to Caddy."""
+        logs, _ = self.caddy_logs(0o750)
+        target = self.root / "etc/secret"
+        target.mkdir(mode=0o700)
+        (target / "novrin-talk-login.log").write_text("not yours")
+        for link in (logs / "novrin-talk", logs):
+            if link == logs:
+                (logs / "novrin-talk").unlink()
+                logs.rmdir()
+            link.symlink_to(target)
+            for args in (["--server-name", NAME], ["--uninstall"]):
+                with self.subTest(link=link.name, args=args):
+                    before = self.everything()
+                    self.calls.write_text("")
+                    done = self.install(*args)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn(f"{link} is a link", done.stderr)
+                    self.assertEqual(self.everything(), before)
+                    self.assertNotRegex(self.calls.read_text(), self.CHANGES)
+
+    def test_root_does_nothing_itself_in_caddys_log_folder(self):
+        self.caddy_logs(0o750)
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        for call in self.calls.read_text().splitlines():
+            if call.startswith("install ") and "/var/log/caddy" in call:
+                self.assertIn(f"runuser -u caddy -- {call}", self.calls.read_text())
+
+    def test_ports_in_use_are_refused(self):
+        for port in (8443, 7881, 7882, 8009, 13040, 13041, 13042):
+            with self.subTest(port):
+                self.stub("ss", f"echo 'tcp LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:*'")
+                before = self.everything()
+                done = self.install("--server-name", NAME)
+                self.assertIn(f"already in use: 127.0.0.1:{port}", done.stderr)
+                self.assertEqual(self.everything(), before)
+
     def test_the_mode_an_older_install_changed_is_put_back(self):
         """Its sign-in log straight in Caddy's folder shows that it was there; it set 0755."""
         for args in (["--server-name", NAME], ["--uninstall"]):
@@ -1041,11 +1081,15 @@ class Install(unittest.TestCase):
         script = (self.bin / "firewall-cmd").read_text()
         (self.bin / "firewall-cmd").write_text(script.replace('case "$*" in', 'case "$*" in *--check-config) exit 1;;', 1))
         self.assertNotEqual(self.install("--server-name", NAME).returncode, 0)
-        after = {n: d for n, d in self.tree().items() if "/updating" not in n and "/before-update/" not in n}
-        self.assertEqual(after, before)
+        after = {n: d for n, d in self.tree().items() if "/before-update/" not in n}
+        self.assertEqual(after, before)  # and no note of an unfinished update
+        note = self.root / "var/lib/novrin-talk/updating"
+        note.write_text(f"{self.root}/var/lib/novrin-talk/before-update/update-20261222-010203.tar\n")
+        self.assertNotEqual(self.install("--server-name", NAME).returncode, 0)
+        self.assertTrue(note.exists())  # an earlier one that did not finish still counts
 
     def test_refused_site_is_rolled_back(self):
-        refusals = {"validate": ("runuser", "exit 1"),
+        refusals = {"validate": ("runuser", '[ "$4" != caddy ] || exit 1; ' + self.AS_CADDY),
                     "reload": ("systemctl", '[ "$1" = show ] && exit 0; [ "$1" = cat ] && exit 1; [ "$1 $2" = "reload caddy.service" ] && exit 1; [ "$2 $3" = "-q fail2ban.service" ] && exit 1')}
         for old in (None, "# the site before\n"):
             for step, (tool, body) in refusals.items():

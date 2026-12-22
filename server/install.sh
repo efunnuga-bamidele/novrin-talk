@@ -159,13 +159,22 @@ policy_subnet() { sed -n 's/.*<source address="\([^"]*\)".*/\1/p' "$1" | head -n
 # The sign-in log has its own folder in Caddy's, where SELinux lets Caddy write and fail2ban read. Earlier versions
 # put the log straight into Caddy's folder and set that to 0755. Such a log there shows that this happened: move it,
 # and take back what 0755 added to Novrin's 0750. Without one, the folder's mode is not this script's business.
+# Caddy can write there, so a Caddy that was taken over could put a link in the way of root. Hence the check, and
+# everything in that folder is done with Caddy's rights only: a link made after the check then gains nothing.
+check_caddy_logs() {
+  local path
+  for path in "$CADDY_LOGS" "$(dirname "$LOG")"; do
+    [[ ! -L $path ]] || die "$path is a link, and Caddy can write there. Nothing was changed. Find out who made it, and delete it yourself"
+  done
+}
+as_caddy() { run runuser -u caddy -- "$@"; }
 tidy_caddy_logs() {
   local old
   [[ -f $CADDY_LOGS/novrin-talk-login.log ]] || return 0
-  [[ $(stat -c %a "$CADDY_LOGS") != 755 ]] || run chmod 0750 "$CADDY_LOGS"
-  [[ -d $(dirname "$LOG") ]] || run install -d -m 0750 -o caddy -g caddy "$(dirname "$LOG")"
+  [[ $(stat -c %a "$CADDY_LOGS") != 755 ]] || as_caddy chmod 0750 "$CADDY_LOGS"
+  [[ -d $(dirname "$LOG") ]] || as_caddy install -d -m 0750 "$(dirname "$LOG")"
   for old in "$CADDY_LOGS"/novrin-talk-login.log "$CADDY_LOGS"/novrin-talk-login-*; do
-    [[ ! -f $old ]] || run mv -f -- "$old" "$(dirname "$LOG")/"
+    [[ ! -f $old ]] || as_caddy mv -f -- "$old" "$(dirname "$LOG")/"
   done
 }
 
@@ -262,6 +271,7 @@ finish() { # on every exit
 backup_first() {
   local image i
   if [[ -f $UPDATING ]]; then
+    unfinished=1
     earlier=$(<"$UPDATING")
     [[ -n $earlier || -f $STATE/secrets/admin_token ]] || return 0 # the first install never finished: nobody has an account
   fi
@@ -291,6 +301,7 @@ backup_first() {
   echo "$backup" >"$UPDATING"
 }
 
+check_caddy_logs
 if ((uninstall)); then
   say "Remove Novrin Talk${installed:+ ($installed)}"
   if ((delete && !dry)); then
@@ -333,8 +344,9 @@ if ((uninstall)); then
   if ((delete)); then
     say "Data: $STATE, $CONF, $NIGHTLY and the sign-in log"
     delete_folder "$STATE"
-    run rm -f -- "$NIGHTLY/talk.tar" "$NIGHTLY/.talk.tar.partial" "$NIGHTLY/.talk.tar.db" "$LOG" "${LOG%.log}"-*
-    [[ ! -d $(dirname "$LOG") ]] || run rmdir -- "$(dirname "$LOG")" || true
+    run rm -f -- "$NIGHTLY/talk.tar" "$NIGHTLY/.talk.tar.partial" "$NIGHTLY/.talk.tar.db"
+    as_caddy rm -f -- "$LOG" "${LOG%.log}"-*
+    [[ ! -d $(dirname "$LOG") ]] || as_caddy rmdir -- "$(dirname "$LOG")" || true
     [[ ! -d $NIGHTLY || -L $NIGHTLY ]] || run rmdir -- "$NIGHTLY" || true
     delete_folder "$CONF"
     delete_users
@@ -373,13 +385,13 @@ firewall-cmd -q --state 2>/dev/null ||
   die "firewalld is not running. It keeps the Talk containers away from this machine's other services"
 find_zone
 check_users
-backup='' earlier='' newer='' old_images='' helper='' started=0
+backup='' earlier='' newer='' unfinished=0 old_images='' helper='' started=0
 work=$(mktemp -d)
 trap finish EXIT
 # Also checks the name. The secrets made here are thrown away, and the ids are not used: the users may not exist yet.
 python3 "$HERE/render.py" --set UID=1 --set GID=1 --set DB_UID=1 --set DB_GID=1 --server-name "$name" --secrets "$work/check-secrets" --out "$work/check"
 if [[ -z $installed ]]; then
-  busy=$(ss -Htuln | awk '{print $5}' | grep -E ':(8443|7881|7882|13040|13041|13042)$' || true)
+  busy=$(ss -Htuln | awk '{print $5}' | grep -E ':(8443|7881|7882|8009|13040|13041|13042)$' || true)
   [[ -z $busy ]] || die "these addresses are already in use: ${busy//$'\n'/ }"
 fi
 echo "    Server name: $name   Caddyfile: $caddyfile   Talk site: $SITE"
@@ -428,6 +440,7 @@ else
     [[ -z $rules ]] || ! set_live_rules "$rules"; then
     if [[ -f $work/old-policy.xml ]]; then cp -p "$work/old-policy.xml" "$POLICY"; else rm -f "$POLICY"; fi
     set_live_rules "$before" || true
+    ((unfinished)) || rm -f "$UPDATING" # this update changed nothing; an earlier one that did not finish still counts
     die "firewalld did not accept the policy for the containers, so the firewall is as it was, and nothing was started or changed"
   fi
 fi
@@ -485,8 +498,8 @@ else
   install -m 0644 "$work"/new/quadlets/* "$UNITS/"
   tidy_caddy_logs
   [[ -d $CADDY_LOGS ]] || install -d -m 0750 -o caddy -g caddy "$CADDY_LOGS"
-  install -d -m 0750 -o caddy -g caddy "$(dirname "$LOG")"
-  [[ -f $LOG ]] || install -m 0640 -o caddy -g caddy /dev/null "$LOG"
+  as_caddy install -d -m 0750 "$(dirname "$LOG")"
+  [[ -f $LOG ]] || as_caddy install -m 0640 /dev/null "$LOG"
   ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$CADDY_LOGS" "$ADMIN" "$ADDRESS" "$TIMER".*
 fi
 
