@@ -13,13 +13,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 SERVER = Path(__file__).resolve().parents[1]
 NAME, P = "talk.example.org", "novrin-talk-test"
 PUBLIC, LAN, SYNAPSE = 18443, 18444, 13940
 CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424"
-PARTS = ("postgres", "synapse", "livekit", "lkjwt", "caddy")
+PEBBLE_IMAGE = "ghcr.io/letsencrypt/pebble:2.10.3"  # Let's Encrypt's own test server
+PARTS = ("pebble", "postgres", "synapse", "livekit", "lkjwt", "caddy")
 JPEG = os.urandom(200_000)
 
 
@@ -60,9 +62,9 @@ class Stack:
         run(SERVER / "render.py", "--server-name", NAME, "--secrets", self.state / "secrets", "--out", base / "out",
             *(a for kv in {
                 "PREFIX": P, "STATE": self.state, "SECRETS": self.state / "secrets", "CONF": self.conf,
-                "LOG": "/logs/login.log", "SUBNET": "10.189.41", "PUBLIC_PORT": 8443, "SYNAPSE_PORT": SYNAPSE,
+                "LOG": "/logs/login.log", "SUBNET": "10.189.41", "PUBLIC_PORT": 8443, "HOME_PORT": 8444, "INNER_PORT": 443, "SYNAPSE_PORT": SYNAPSE,
                 "JWT_PORT": 13941, "LIVEKIT_BIND": "0.0.0.0", "LIVEKIT_NETWORK": "novrin-talk.network",
-                "EXTERNAL_IP": "false", "ISSUER": "issuer internal", "SYNAPSE_UPSTREAM": f"{P}-synapse:8008",
+                "EXTERNAL_IP": "false", "SYNAPSE_UPSTREAM": f"{P}-synapse:8008",
                 "ADD_HOST": "Environment=LIVEKIT_INSECURE_SKIP_VERIFY_TLS=YES_I_KNOW_WHAT_I_AM_DOING",
                 "JWT_UPSTREAM": f"{P}-lkjwt:8080", "LIVEKIT_UPSTREAM": f"{P}-livekit:13042"}.items()
               for a in ("--set", f"{kv[0]}={kv[1]}")))
@@ -76,9 +78,18 @@ class Stack:
         # As install.sh does; "podman unshare" is root as far as the containers' user ids go.
         run("podman", "unshare", "chown", "-R", "991:991", self.state / "synapse",
             *(self.state / "secrets" / n for n in ("synapse.yaml", "lkjwt.yaml", "livekit.keys")))
+        # A small quota, to see it work.
+        config = self.conf / "synapse/homeserver.yaml"
+        config.write_text(config.read_text().replace("max_size: 5G", "max_size: 20M"))
         # Like the home server's Caddyfile: a default name, a home-only site, and the Talk file imported.
-        (base / "Caddyfile").write_text("{\n\tlocal_certs\n\tskip_install_trust\n\tdefault_sni home.local\n}\n"
-                                        "import /talk.caddyfile\nhome.local {\n\trespond \"HOME ONLY\"\n}\n")
+        # Its certificate settings stay as installed; only the ACME server is Pebble instead of Let's Encrypt.
+        (base / "Caddyfile").write_text(
+            "{\n\tlocal_certs\n\tskip_install_trust\n\tdefault_sni home.local\n\tacme_ca https://pebble:14000/dir\n"
+            "\tacme_ca_root /pebble.pem\n}\nimport /talk.caddyfile\nhttps://home.local:8444 {\n\trespond \"HOME ONLY\"\n}\n")
+        # Pebble checks the name on 8443, where the router sends the internet's 443.
+        (base / "pebble.json").write_text(json.dumps({"pebble": {
+            "listenAddress": "0.0.0.0:14000", "managementListenAddress": "0.0.0.0:15000", "httpPort": 80, "tlsPort": 8443,
+            "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem"}}))
         self.env = dict(os.environ, TALK_CONF=str(self.conf), TALK_STATE=str(self.state), TALK_PREFIX=P,
                         TALK_URL=f"http://127.0.0.1:{SYNAPSE}")
 
@@ -88,7 +99,7 @@ class Stack:
         for line in (self.base / f"out/quadlets/novrin-talk-{part}.container").read_text().splitlines():
             key, _, value = line.partition("=")
             flag = {"Volume": "-v", "User": "--user", "PublishPort": "-p", "EnvironmentFile": "--env-file",
-                    "HealthCmd": "--health-cmd", "DropCapability": "--cap-drop"}.get(key)
+                    "HealthCmd": "--health-cmd", "Sysctl": "--sysctl", "DropCapability": "--cap-drop"}.get(key)
             if flag:
                 args += [flag, value]
             elif key == "Environment":
@@ -110,14 +121,20 @@ class Stack:
                    if "=" in l and not l.startswith("#"))
         run("podman", "network", "create", "--subnet", net["Subnet"], "--gateway", net["Gateway"],
             *(["--opt", net["Options"]] if "Options" in net else []), P)
-        caddy = ["--network", f"{P}:alias={NAME}", "-p", f"127.0.0.1:{PUBLIC}:8443", "-p", f"127.0.0.1:{LAN}:443",
+        caddy = ["--network", f"{P}:alias={NAME}", "-p", f"127.0.0.1:{PUBLIC}:8443", "-p", f"127.0.0.1:{LAN}:8444",
+                 "-v", f"{self.base}/pebble.pem:/pebble.pem:ro,z",
                  "-v", f"{self.base}/Caddyfile:/etc/caddy/Caddyfile:ro,z", "-v", f"{self.conf}:{self.conf}:ro,z",
                  "-v", f"{self.base}/out/novrin-talk.caddyfile:/talk.caddyfile:ro,z",
                  "-v", f"{self.state}/logs:/logs:z", CADDY_IMAGE]
+        pebble = ["--network", f"{P}:alias=pebble", "-e", "PEBBLE_VA_NOSLEEP=1", "-v",
+                  f"{self.base}/pebble.json:/pebble.json:ro,z", PEBBLE_IMAGE, "-config", "/pebble.json"]
+        run("podman", "create", "--name", f"{P}-validate", PEBBLE_IMAGE)
+        run("podman", "cp", f"{P}-validate:/test/certs/pebble.minica.pem", self.base / "pebble.pem")
+        run("podman", "rm", f"{P}-validate")
         print("caddy validate:", run("podman", "run", "--rm", "--name", f"{P}-validate", *caddy[6:], "caddy", "validate",
                                      "--config", "/etc/caddy/Caddyfile").stdout.strip() or "ok", flush=True)
         for part in PARTS:
-            run("podman", "run", "-d", "--name", f"{P}-{part}", *(caddy if part == "caddy" else self.quadlet(part)))
+            run("podman", "run", "-d", "--name", f"{P}-{part}", *({"caddy": caddy, "pebble": pebble}.get(part) or self.quadlet(part)))
             if part == "postgres":
                 self.wait(lambda: run("podman", "exec", f"{P}-postgres", "pg_isready", "-h", "127.0.0.1", "-U", "synapse",
                                       check=False).returncode == 0, part)
@@ -125,6 +142,12 @@ class Stack:
                 self.wait_synapse()
         self.wait(lambda: curl("/_matrix/client/versions")[0] == 200, "the public port")
         self.admin("setup")
+
+    def fresh_limits(self):
+        """Synapse keeps its rate limits in memory; every request here comes from one address."""
+        run("podman", "restart", "-t", "5", f"{P}-synapse")
+        self.wait_synapse()
+        self.wait(lambda: curl("/_matrix/client/versions")[0] == 200, "the public port")
 
     def wait_synapse(self):
         self.wait(lambda: run("curl", "-fsS", f"http://127.0.0.1:{SYNAPSE}/health", check=False).returncode == 0, "synapse")
@@ -163,6 +186,97 @@ def register(user, password, code):
     return status, json.loads(body)
 
 
+def certificate():
+    shown = run("openssl", "s_client", "-connect", f"127.0.0.1:{PUBLIC}", "-servername", NAME, check=False, input="").stdout
+    return run("openssl", "x509", "-noout", "-issuer", "-serial", check=False, input=shown).stdout
+
+
+def certificates(stack):
+    first = certificate()
+    check("Pebble" in first, "ACME: a certificate over TLS-ALPN on the public port", first)
+    run("podman", "restart", "-t", "5", f"{P}-caddy")
+    stack.wait(lambda: certificate(), "Caddy after a restart")
+    check(certificate() == first, "ACME: kept over a restart")
+    run("podman", "exec", f"{P}-caddy", "sh", "-c", "rm -r /data/caddy/certificates/pebble*")
+    run("podman", "restart", "-t", "5", f"{P}-caddy")
+    stack.wait(lambda: "Pebble" in certificate(), "a new certificate")
+    check(certificate() != first, "ACME: issued again when it is gone")
+
+
+def raw_paths(token, room):
+    """Requests go on exactly as sent, so what Caddy lets through must be what Synapse will match."""
+    attack = "/_synapse/admin/v2/users/..%2f..%2f..%2f..%2f_matrix%2fclient%2fx"
+    direct = run("curl", "-sS", "--path-as-is", f"http://127.0.0.1:{SYNAPSE}{attack}").stdout
+    check("M_MISSING_TOKEN" in direct, "Synapse itself takes the disguised path as its admin API", direct[:200])
+    for port in (PUBLIC, LAN):
+        for path in (attack, attack.replace("%2f", "%2F"), "/_synapse/admin/v1/register/..%2f..%2f..%2f..%2f_matrix/client/x",
+                     "/_synapse/admin/v1/register/%2e%2e/%2e%2e/%2e%2e/%2e%2e/_matrix/client/x",
+                     "/_synapse/admin/v1/register/../../../../_matrix/media/x", "/_synapse%2f..%2f_matrix/client/versions",
+                     "/_matrix/client/..%2f..%2f_synapse/admin/v1/register", "/_matrix/client/../../_synapse/admin/v1/register",
+                     "/_matrix/client/%2e%2e%2f%2e%2e%2f_synapse/admin/v1/register", "/_matrix/client/..%5c..%5c_synapse/admin/v1/register",
+                     "/_matrix/client//versions", "//_matrix/client/versions", "/_matrix/client/./versions", "/x/../_matrix/client/versions",
+                     "/_matrix%2fclient/versions", "/%5fmatrix/client/versions", "/livekit/jwt/..%2f..%2f_matrix/client/versions",
+                     "/livekit/sfu/rtc/..%2ftwirp/livekit.RoomService/ListRooms", "/livekit/sfu/rtc/../twirp/livekit.RoomService/ListRooms"):
+            status, body = curl(path, port=port)
+            check(status in (400, 404) and "nonce" not in body and "errcode" not in body and "versions" not in body,
+                  f"{port} {path} stops at Caddy", (status, body[:200]))
+    quote = lambda text: urllib.parse.quote(text, safe="")
+    alias = f"/_matrix/client/v3/directory/room/{quote(f'#a/b//c:{NAME}')}"
+    check(curl(alias, "-X", "PUT", data={"room_id": room}, token=token)[0] == 200 and room in curl(alias, token=token)[1],
+          "a room alias with slashes works")
+    state = f"/_matrix/client/v3/rooms/{quote(room)}/state/org.example.test/{quote('/a//b %$@!')}"
+    check(curl(state, "-X", "PUT", data={"x": "y"}, token=token)[0] == 200 and curl(state, token=token) == (200, '{"x":"y"}'),
+          "a state key with slashes works")
+    old = json.loads(curl("/_matrix/client/v3/createRoom", data={"room_version": "3"}, token=token)[1])["room_id"]
+    for n in range(40):  # a "/" is in about half of the event ids of room version 3
+        event = json.loads(curl(f"/_matrix/client/v3/rooms/{quote(old)}/send/m.room.message/{n}", "-X", "PUT",
+                                data={"msgtype": "m.text", "body": "x"}, token=token)[1])["event_id"]
+        if "/" in event:
+            break
+    check("/" in event and curl(f"/_matrix/client/v3/rooms/{quote(old)}/event/{quote(event)}", token=token)[0] == 200,
+          "an event id with a slash works", event)
+
+
+def big_bodies(base, token):
+    big, huge = base / "big", base / "huge"
+    big.write_bytes(os.urandom(3 << 20))
+    huge.write_bytes(bytes(90 << 20))
+    send = lambda path, file, *args, token=None: curl(path, "--data-binary", f"@{file}", "-H", "Expect:", *args, token=token)
+    for path in ("/_matrix/client/v3/login", "/_matrix/media/v3/upload", "/livekit/jwt/sfu/get"):
+        status, body = send(path, big)
+        check(status == 413, f"3 MiB to {path} without signing in is refused", (status, body[:200]))
+    check(send("/_matrix/client/v3/login", big, token=token)[0] == 413, "3 MiB is too much for anything but an upload")
+    started = time.time()
+    status, _ = send("/_matrix/media/v3/upload", huge, "--limit-rate", "10M", token="x")
+    check(status in (0, 401) and time.time() - started < 5, "a large upload with a wrong token is not read", (status, time.time() - started))
+    check(send("/_matrix/media/v3/upload", big, token=token)[0] == 200, "3 MiB upload")
+    status, body = json.loads(curl("/_matrix/media/v1/create", "-X", "POST", token=token)[1])["content_uri"].removeprefix("mxc://"), ""
+    check(send(f"/_matrix/media/v3/upload/{status}", big, "-X", "PUT", token=token)[0] == 200, "3 MiB upload in two steps")
+    big.write_bytes(bytes(18 << 20))
+    status, body = send("/_matrix/media/v3/upload", big, token=token)
+    check(status == 403 and "M_USER_LIMIT_EXCEEDED" in body, "the upload quota", (status, body[:200]))
+
+
+def sign_in_limits(stack):
+    source = "from synapse.rest.client.login import LoginRestServlet as L; print(*(p.pattern for p in L.PATTERNS))"
+    pattern = run("podman", "exec", f"{P}-synapse", "python", "-c", source).stdout.strip()
+    versions = re.fullmatch(r"\^/_matrix/client/\((.*)\)/login\$", pattern).group(1).split("|")
+    check("unstable" in versions, f"Synapse signs people in under {versions}")
+    stack.fresh_limits()
+    for version in versions:
+        status, _ = curl(f"/_matrix/client/{version}/login", data={"type": "m.login.password", "password": "wrong", "user": version[:2]})
+        log = run("podman", "exec", f"{P}-caddy", "cat", "/logs/login.log").stdout
+        check(status == 403 and f"/_matrix/client/{version}/login" in log, f"a refused sign-in under {version} is in the login log", status)
+
+    def attempt(address, password):  # past Caddy, which would put in the real address
+        return int(run("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", f"X-Forwarded-For: {address}", "-d",
+                       json.dumps({"type": "m.login.password", "password": password, "user": "ann"}),
+                       f"http://127.0.0.1:{SYNAPSE}/_matrix/client/v3/login").stdout)
+    codes = [attempt("203.0.113.1", "wrong") for _ in range(30)]
+    check(codes.count(403) in range(8, 13) and codes[-1] == 429, "a stranger is slowed down", codes)
+    check(attempt("198.51.100.7", "correct horse") == 200, "and does not lock the owner out")
+
+
 def isolation():
     subject = lambda sni: run("openssl", "s_client", "-connect", f"127.0.0.1:{PUBLIC}",
                               *(("-servername", sni) if sni else ("-noservername",)), check=False, input="").stdout
@@ -181,13 +295,8 @@ def isolation():
                  "/_synapse/client/", "/_matrix/federation/v1/version", "/_matrix/federation/v1/openid/userinfo",
                  "/_matrix/key/v2/server", "/.well-known/matrix/server", "/livekit/sfu/twirp/livekit.RoomService/ListRooms",
                  "/livekit/sfu/", "/livekit/jwt/healthz", "/livekit/jwt/sfu_webhook", "/_matrix/app/v1/ping",
-                 "/_matrix/client/../../_synapse/admin/v1/server_version", "//_synapse/admin/v1/server_version",
-                 "/_matrix/client/%2e%2e/%2e%2e/_synapse/admin/v1/server_version", "/%5fsynapse/admin/v1/server_version",
-                 "/_matrix/client/..%2f..%2f_synapse/admin/v1/server_version"):
-        # Rootless podman makes this test's LAN requests come from the containers' own subnet, which may
-        # use these three on the LAN port.
-        inner = path.endswith(("/openid/userinfo", "/ListRooms", "/.well-known/matrix/server"))
-        for port in (PUBLIC,) if inner else (PUBLIC, LAN):
+                 "//_synapse/admin/v1/server_version", "/%5fsynapse/admin/v1/server_version"):
+        for port in (PUBLIC, LAN):
             status, body = curl(path, port=port)
             check(status in (400, 404) and "server_version" not in body and "nonce" not in body, f"{port} {path} is {status}", (status, body))
 
@@ -199,6 +308,7 @@ def main():
     try:
         one.up()
         isolation()
+        certificates(one)
         well_known = json.loads(curl("/.well-known/matrix/client")[1])
         check(well_known["m.homeserver"]["base_url"] == f"https://{NAME}", "well-known names the server")
 
@@ -242,7 +352,10 @@ def main():
         out = run("podman", "exec", f"{P}-synapse", "curl", "-sS", "--max-time", "5", "http://1.1.1.1/", check=False)
         check(out.returncode != 0, "the containers cannot call out", out.stdout[:80])
 
-        codes = [login("ann", "wrong")[0] for _ in range(8)]
+        raw_paths(token, room)
+        big_bodies(base, token)
+        sign_in_limits(one)
+        codes = [login("ann", "wrong")[0] for _ in range(12)]
         check(codes[0] == 403 and codes[-1] == 429, "password guessing is slowed down", codes)
         log = (one.state / "logs/login.log").read_text() if os.access(one.state / "logs/login.log", os.R_OK) else ""
         check('"status":403' in log and "openid" not in log and token not in log, "the login log has sign-ins only, and no tokens", log[:300])

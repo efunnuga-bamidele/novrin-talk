@@ -6,6 +6,8 @@ Description=Novrin Talk: PostgreSQL
 ContainerName=@PREFIX@-postgres
 Image=docker.io/library/postgres:16.16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
 Network=novrin-talk.network
+# The firewall policy names the IPv4 network; without IPv6 there is no link-local way around it.
+Sysctl=net.ipv6.conf.all.disable_ipv6=1
 Volume=@STATE@/postgres:/var/lib/postgresql/data:Z
 # POSTGRES_PASSWORD and PGPASSWORD.
 EnvironmentFile=@SECRETS@/postgres.env

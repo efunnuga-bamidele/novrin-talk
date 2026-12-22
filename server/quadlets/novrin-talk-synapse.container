@@ -9,6 +9,8 @@ ContainerName=@PREFIX@-synapse
 Image=docker.io/matrixdotorg/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550
 User=@UID@:@UID@
 Network=novrin-talk.network
+# The firewall policy names the IPv4 network; without IPv6 there is no link-local way around it.
+Sysctl=net.ipv6.conf.all.disable_ipv6=1
 PublishPort=127.0.0.1:@SYNAPSE_PORT@:8008
 Volume=@CONF@/synapse:/config:ro,z
 Volume=@SECRETS@/synapse.yaml:/secrets/synapse.yaml:ro,z

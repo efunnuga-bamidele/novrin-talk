@@ -3,8 +3,9 @@
 
 Usage: render.py --server-name NAME --secrets DIR --out DIR [--set KEY=VALUE ...]
 
-Writes OUT/quadlets, OUT/conf (goes to /etc/novrin-talk) and OUT/novrin-talk.caddyfile. Creates the
-secrets that are missing in the secrets directory, mode 0600, and never changes one that exists.
+Writes OUT/quadlets, OUT/conf (goes to /etc/novrin-talk), OUT/novrin-talk.caddyfile and the firewall
+policy OUT/novrin-talk-policy.xml. Creates the secrets that are missing in the secrets
+directory, mode 0600, and never changes one that exists.
 --set overrides a value of DEFAULTS; the tests use it, install.sh does not.
 """
 import argparse
@@ -25,6 +26,8 @@ DEFAULTS = {
     "SUBNET": "10.189.40",
     "UID": "991",
     "PUBLIC_PORT": "8443",
+    "HOME_PORT": "443",
+    "INNER_PORT": "8009",  # free on Novrin Server, and SELinux lets Caddy take it
     "SYNAPSE_PORT": "13040",
     "JWT_PORT": "13041",
     "LIVEKIT_PORT": "13042",
@@ -113,6 +116,7 @@ def main():
         HERE / "templates/log.yaml": out / "conf/synapse/log.yaml",
         HERE / "templates/livekit.yaml": out / "conf/livekit/livekit.yaml",
         HERE / "templates/novrin-talk.caddyfile": out / "novrin-talk.caddyfile",
+        HERE / "templates/novrin-talk-policy.xml": out / "novrin-talk-policy.xml",
     }
     for source, target in targets.items():
         target.parent.mkdir(parents=True, exist_ok=True)

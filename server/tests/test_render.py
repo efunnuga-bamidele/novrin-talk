@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 SERVER = Path(__file__).resolve().parents[1]
 NAME = "talk.example.org"
@@ -66,7 +67,7 @@ class Render(unittest.TestCase):
 
     def test_public_paths(self):
         self.assertNotIn("/_synapse", self.caddy)
-        public = self.caddy[self.caddy.index("(novrin_talk_public)"):self.caddy.index(f"https://{NAME}:443")]
+        public = self.caddy[self.caddy.index("(novrin_talk_public)"):self.caddy.index(f"https://{NAME}:8009")]
         self.assertNotIn("federation", public)
         self.assertNotIn("twirp", public)
 
@@ -76,6 +77,14 @@ class Render(unittest.TestCase):
                 self.assertTrue(port.startswith("127.0.0.1:"), f"{name}: {port}")
         self.assertIn('bind_addresses: ["127.0.0.1"]', self.files["conf/livekit/livekit.yaml"])
         self.assertIn("Options=no_default_route=true", self.files["quadlets/novrin-talk.network"])
+
+
+    def test_firewall_policy(self):
+        policy = ElementTree.fromstring(self.files["novrin-talk-policy.xml"])
+        rules = [(int(r.get("priority")), r.find("source").get("address"), [e.tag for e in r][-1]) for r in policy.iter("rule")]
+        self.assertEqual({source for _, source, _ in rules}, {"10.189.40.0/24"})
+        self.assertEqual(max(rules)[2], "reject")
+        self.assertLess(int(policy.get("priority")), 0)  # before the zones: Podman's networks are in "trusted"
 
 
 class Install(unittest.TestCase):
@@ -94,7 +103,8 @@ class Install(unittest.TestCase):
                      "restorecon"):
             self.stub(tool, "")
         self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1" = cat ] && exit 1; [ "$2 $3" = "-q fail2ban.service" ] && exit 1')
-        self.stub("firewall-cmd", '[ "$1" = --list-ports ] && echo "1025-8000/tcp 7882/udp"; [ "$1" = --get-default-zone ] && echo home')
+        self.stub("ip", 'echo "default via 192.0.2.9 dev vpn0 metric 700"; echo "default via 192.0.2.1 dev wlan0 proto dhcp metric 600"')
+        self.firewall()
         # install(1) without the owner, which needs root; talk-admin is not run for real.
         self.stub("install", 'n=; for a; do shift; case $n in 1) n=; continue;; esac; case $a in -o|-g) n=1; continue;; esac; '
                   'set -- "$@" "$a"; done; /usr/bin/install "$@"; for last; do :; done; '
@@ -104,6 +114,18 @@ class Install(unittest.TestCase):
         path = self.bin / tool
         path.write_text(f'#!/bin/sh\necho "{tool} $*" >>"{self.calls}"\n{body}\nexit 0\n')
         path.chmod(0o755)
+
+    def firewall(self, home="novrin-home", ports="1025-8000/tcp 7882/udp"):
+        """The default zone is the one for strangers' networks, as on Novrin."""
+        self.stub("firewall-cmd", f"""case "$*" in
+            *--get-default-zone) echo novrin-public;;
+            *--get-zone-of-interface=wlan0) {f'echo {home}' if home else 'echo "no zone" >&2; exit 2'};;
+            *--get-zone-of-interface=*) echo trusted;;
+            *--get-zones) echo "block drop external home novrin-home novrin-public public trusted";;
+            *--zone=home*--list-ports) ;;
+            *--zone=novrin-home*--list-ports) echo "{ports}";;
+            *--list-ports) echo "wrong zone" >&2; exit 1;;
+            esac""")
 
     def install(self, *args):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TALK_ROOT=str(self.root))
@@ -129,7 +151,10 @@ class Install(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         first = self.tree()
         self.assertIn(self.SITE, first)
-        self.assertEqual(first["etc/novrin-talk/firewall-ports"], b"home 8443/tcp\n")  # the others were open
+        self.assertEqual(first["etc/novrin-talk/firewall-ports"], b"novrin-home 8443/tcp\n")  # the others were open
+        self.assertIn("etc/firewalld/policies/novrin-talk.xml", first)
+        calls = self.calls.read_text()
+        self.assertLess(calls.index("firewall-cmd -q --reload"), calls.index("systemctl restart novrin-talk"))
         for name, data in first.items():
             if "/secrets/" in name:
                 self.assertNotIn(data.decode().split('"')[-2] if '"' in data.decode() else data.decode(), done.stdout + done.stderr)
@@ -139,11 +164,51 @@ class Install(unittest.TestCase):
         other = self.install("--server-name", "other.example.org")
         self.assertNotEqual(other.returncode, 0)
         self.assertIn("cannot be changed", other.stderr)
+        self.assertEqual(self.calls.read_text().count("firewall-cmd -q --reload"), 1)  # not again when nothing changed
         self.assertEqual(self.install("--uninstall").returncode, 0)
         left = self.tree()
+        self.assertNotIn("etc/firewalld/policies/novrin-talk.xml", left)
         self.assertNotIn(self.SITE, left)
         self.assertIn("var/lib/novrin-talk/secrets/synapse.yaml", left)
         self.assertFalse([n for n in left if "containers/systemd" in n])
+
+    def test_ports_already_open_are_left_alone(self):
+        self.firewall(ports="1025-65535/tcp 1025-65535/udp")  # Novrin's home zone
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Firewall zone: novrin-home", done.stdout)
+        self.assertNotIn("--add-port", self.calls.read_text())
+
+    def test_untrusted_zone_is_refused(self):
+        before = self.tree()
+        for home in ("public", "novrin-public", "drop", "block", "external", None):
+            with self.subTest(home):
+                self.firewall(home=home)
+                done = self.install("--server-name", NAME)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("do not trust", done.stderr)
+        for zone in ("public", "nonsense"):
+            self.assertNotEqual(self.install("--server-name", NAME, "--zone", zone).returncode, 0)
+        self.assertEqual(self.tree(), before)
+        done = self.install("--server-name", NAME, "--zone", "home")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        calls = self.calls.read_text()
+        self.assertIn("--zone=home --add-port=8443/tcp", calls)
+        self.assertNotIn("public --add-port", calls)
+
+    def test_firewalld_is_required(self):
+        self.stub("firewall-cmd", "exit 252")
+        done = self.install("--server-name", NAME)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("firewalld is not running", done.stderr)
+
+    def test_refused_policy_is_taken_out(self):
+        script = (self.bin / "firewall-cmd").read_text()
+        (self.bin / "firewall-cmd").write_text(script.replace('case "$*" in', 'case "$*" in *--check-config) exit 1;;', 1))
+        done = self.install("--server-name", NAME)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("etc/firewalld/policies/novrin-talk.xml", self.tree())
+        self.assertNotIn("systemctl restart novrin-talk", self.calls.read_text())
 
     def test_refused_site_is_rolled_back(self):
         refusals = {"validate": ("runuser", "exit 1"),

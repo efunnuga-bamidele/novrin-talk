@@ -9,6 +9,8 @@ ContainerName=@PREFIX@-lkjwt
 Image=ghcr.io/element-hq/lk-jwt-service:0.11.0@sha256:ad00da4396e3fe43d7ba6f68940727ac99591ef31ee1adf9c3a0d6a04ef2e357
 User=@UID@:@UID@
 Network=novrin-talk.network
+# The firewall policy names the IPv4 network; without IPv6 there is no link-local way around it.
+Sysctl=net.ipv6.conf.all.disable_ipv6=1
 PublishPort=127.0.0.1:@JWT_PORT@:8080
 # The public name, answered by Caddy on this machine.
 @ADD_HOST@

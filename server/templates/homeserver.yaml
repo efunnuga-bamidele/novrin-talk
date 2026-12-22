@@ -23,6 +23,10 @@ database:
 
 media_store_path: /data/media_store
 max_upload_size: 100M
+# Per person. Far above normal use; it keeps one stolen account from filling the disk.
+media_upload_limits:
+  - { time_period: 1d, max_size: 5G }
+  - { time_period: 30d, max_size: 50G }
 # Fetching previews would make the server request any address a user types.
 url_preview_enabled: false
 
@@ -40,12 +44,17 @@ allow_public_rooms_over_federation: false
 require_auth_for_profile_requests: true
 enable_metrics: false
 
-# Per address: a family behind one home connection can sign in together. Per account: password
-# guessing stops after 5 tries, then one try every 100 seconds, from any number of addresses.
+# failed_attempts counts wrong passwords for one account, from everywhere together. When it is full the
+# right password is refused too, so it must empty faster than a stranger can fill it. One address gets
+# 10 tries, then 1 a minute (and fail2ban bans it for an hour after 10 refusals in 10 minutes); an
+# account forgives 6 wrong tries a minute and holds 20. So one address never locks anybody out: that
+# takes more than 6 addresses that keep going. The most anybody can guess at one account, with any
+# number of addresses, is 8,640 passwords a day; from one address, about 200.
+# address also counts good sign-ins: a family behind one connection can do 10 at once.
 rc_login:
-  address: { per_second: 0.05, burst_count: 10 }
+  address: { per_second: 0.0167, burst_count: 10 }
   account: { per_second: 0.05, burst_count: 10 }
-  failed_attempts: { per_second: 0.01, burst_count: 5 }
+  failed_attempts: { per_second: 0.1, burst_count: 20 }
 rc_registration: { per_second: 0.05, burst_count: 10 }
 rc_registration_token_validity: { per_second: 0.05, burst_count: 5 }
 # Calls send key and keep-alive events in bursts.

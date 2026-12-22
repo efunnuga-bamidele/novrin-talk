@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Install, update or remove the Novrin Talk server on this machine. Run it with sudo.
 #
-# Usage: install.sh --server-name NAME [--dry-run]
+# Usage: install.sh --server-name NAME [--zone ZONE] [--dry-run]
 #        install.sh --uninstall [--delete-data] [--dry-run]
 #
 # NAME is the public DNS name. It becomes part of every account and can never be changed afterwards.
 # Safe to run again: secrets and data are kept, and the files are written again.
+# --zone: the firewalld zone that gets the ports, instead of the one your home network is in.
 # --dry-run prints every step and changes nothing. --uninstall keeps /var/lib/novrin-talk (messages,
 # media, secrets); --delete-data removes that too, after you type the server name.
 set -euo pipefail
@@ -19,6 +20,7 @@ LOG=$ROOT/var/log/caddy/novrin-talk-login.log
 JAIL=$ROOT/etc/fail2ban/jail.d/novrin-talk.local
 FILTER=$ROOT/etc/fail2ban/filter.d/novrin-talk.conf
 BACKUP_DROPIN=$ROOT/etc/systemd/system/novrin-backup.service.d/50-novrin-talk.conf
+POLICY=$ROOT/etc/firewalld/policies/novrin-talk.xml
 ADMIN=$ROOT/usr/local/bin/talk-admin
 UID_TALK=991
 SERVICES=(novrin-talk-postgres novrin-talk-synapse novrin-talk-livekit novrin-talk-lkjwt)
@@ -31,10 +33,11 @@ run() { # run a command, or print it with --dry-run
 }
 usage() { sed -n '4,5p' "$0" | cut -c3- >&2; exit 2; }
 
-name='' dry=0 uninstall=0 delete=0
+name='' zone='' dry=0 uninstall=0 delete=0
 while (($#)); do
   case $1 in
     --server-name) [[ $# -ge 2 ]] || usage; name=$2; shift ;;
+    --zone) [[ $# -ge 2 ]] || usage; zone=$2; shift ;;
     --dry-run) dry=1 ;;
     --uninstall) uninstall=1 ;;
     --delete-data) delete=1 ;;
@@ -42,7 +45,7 @@ while (($#)); do
   esac
   shift
 done
-if ((uninstall)); then [[ -z $name ]] || usage; else [[ -n $name && $delete == 0 ]] || usage; fi
+if ((uninstall)); then [[ -z $name$zone ]] || usage; else [[ -n $name && $delete == 0 ]] || usage; fi
 ((dry)) || [[ -n $ROOT || $EUID -eq 0 ]] || die "run it with sudo (or add --dry-run)"
 installed=$(cat "$CONF/server-name" 2>/dev/null || true)
 
@@ -85,9 +88,27 @@ activate_site() {
   die "Caddy did not accept the Talk site, so the old configuration is back. See: journalctl -u caddy -n 30"
 }
 
-port_open() { # PORT/PROTO: does the default zone already let it in?
+# The zone the home network is in. Not the default zone: on Novrin that is the one for strangers' Wi-Fi.
+find_zone() {
+  local device='' from="--zone"
+  if [[ -z $zone ]]; then
+    device=$(ip -4 route show default | awk '{m = 0; for (i = 1; i < NF; i++) { if ($i == "dev") d = $(i + 1); if ($i == "metric") m = $(i + 1) }
+      if (best == "" || m + 0 < low) { best = d; low = m + 0 } } END { print best }')
+    [[ -n $device ]] || die "this machine has no default route, so its home network is unknown. Name the zone with --zone"
+    zone=$(firewall-cmd --get-zone-of-interface="$device" 2>/dev/null) || zone=$(firewall-cmd --get-default-zone)
+    from="the zone of $device, which has the default route"
+  fi
+  case $zone in
+    public | novrin-public | drop | block | external)
+      die "firewalld zone $zone ($from) is for networks you do not trust, so no port is opened there. Connect to your home network, or name its zone with --zone" ;;
+  esac
+  [[ " $(firewall-cmd --get-zones) " == *" $zone "* ]] || die "firewalld has no zone $zone"
+  echo "    Firewall zone: $zone ($from)"
+}
+
+port_open() { # PORT/PROTO [--permanent]: does the zone already let it in?
   local range low high
-  for range in $(firewall-cmd --list-ports); do
+  for range in $(firewall-cmd ${2:+"$2"} --zone="$zone" --list-ports); do
     [[ ${range#*/} == "${1#*/}" ]] || continue
     low=${range%/*} high=${low#*-} low=${low%-*}
     ((${1%/*} < low || ${1%/*} > high)) || return 0
@@ -114,6 +135,11 @@ if ((uninstall)); then
     run rm -f "$JAIL" "$FILTER"
     run systemctl try-reload-or-restart fail2ban.service || true
   fi
+  if [[ -f $POLICY ]]; then
+    say "Firewall: take the containers' policy out"
+    run rm -f "$POLICY"
+    run firewall-cmd -q --reload || true
+  fi
   if [[ -f $CONF/firewall-ports ]]; then
     say "Firewall: close the ports this script opened"
     while read -r zone port; do
@@ -130,11 +156,14 @@ if ((uninstall)); then
 fi
 
 say "Check"
-for tool in podman caddy python3 openssl systemctl; do
+for tool in podman caddy python3 openssl systemctl firewall-cmd ip; do
   command -v "$tool" >/dev/null || die "$tool is missing"
 done
 [[ -z $installed || $installed == "$name" ]] ||
   die "this server is $installed. The name is part of every account and cannot be changed"
+firewall-cmd -q --state 2>/dev/null ||
+  die "firewalld is not running. It keeps the Talk containers away from this machine's other services"
+find_zone
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # Also checks the name. The secrets made here are thrown away.
@@ -169,6 +198,20 @@ else
   ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$(dirname "$LOG")" "$ADMIN"
 fi
 
+# Before the containers start. A new policy only takes effect with a reload; that is skipped when nothing changed.
+say "Firewall: keep the containers away from this machine's other services"
+if cmp -s "$work/check/novrin-talk-policy.xml" "$POLICY"; then echo "    the policy is already there"
+elif ((dry)); then echo "    would write: $POLICY and reload firewalld"
+else
+  install -D -m 0644 "$work/check/novrin-talk-policy.xml" "$POLICY"
+  ! command -v restorecon >/dev/null || restorecon "$POLICY"
+  if ! firewall-cmd -q --check-config || ! firewall-cmd -q --reload; then
+    rm -f "$POLICY"
+    firewall-cmd -q --reload || true
+    die "firewalld did not accept the policy for the containers, so it was taken out and nothing was started"
+  fi
+fi
+
 say "Containers (the first start downloads about 600 MB)"
 run systemctl daemon-reload
 for s in "${SERVICES[@]}"; do run systemctl restart "$s.service"; done
@@ -178,17 +221,16 @@ say "Caddy: validate the Talk site, then load it; undone at once if Caddy refuse
 if ((dry)); then echo "    would write: $SITE and reload Caddy"; else activate_site "$work/new/novrin-talk.caddyfile"; fi
 
 say "Firewall: ${PORTS[*]}"
-if firewall-cmd -q --state 2>/dev/null; then
-  zone=$(firewall-cmd --get-default-zone)
-  for port in "${PORTS[@]}"; do
-    if port_open "$port"; then echo "    $port is already open in zone $zone"; continue; fi
-    run firewall-cmd -q --permanent --zone="$zone" --add-port="$port"
-    run firewall-cmd -q --zone="$zone" --add-port="$port"
-    ((dry)) || echo "$zone $port" >>"$CONF/firewall-ports"
+for port in "${PORTS[@]}"; do
+  missing=0
+  for mode in --permanent ''; do
+    ! port_open "$port" "$mode" || continue
+    missing=1
+    run firewall-cmd -q ${mode:+"$mode"} --zone="$zone" --add-port="$port"
   done
-else
-  echo "    firewalld is not running: nothing to open"
-fi
+  if ((!missing)); then echo "    $port is already open in zone $zone"
+  elif ((!dry)); then echo "$zone $port" >>"$CONF/firewall-ports"; fi
+done
 
 if systemctl is-active -q fail2ban.service; then
   say "fail2ban: ban addresses that keep failing to sign in"

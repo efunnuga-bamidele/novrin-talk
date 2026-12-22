@@ -1,7 +1,7 @@
 # Novrin Talk: the containers' own network. No default route: nothing in it can call out to the
 # internet or the home network. lk-jwt-service looks up any server name a caller sends it, so without
-# this a stranger could make it send requests from inside the house. The fixed gateway address is how
-# lk-jwt-service reaches Caddy on this machine.
+# this a stranger could make it send requests from inside the house. The gateway is this machine; the
+# firewall policy novrin-talk lets the containers reach only lk-jwt-service's own Caddy listener there.
 [Network]
 NetworkName=@PREFIX@
 Subnet=@SUBNET@.0/24

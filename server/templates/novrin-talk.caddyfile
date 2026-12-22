@@ -3,11 +3,25 @@
 # Caddy picks a site by the name the client sends, so a router forward to the shared port 443 would let
 # anyone ask for the home-only sites. The router forwards to @PUBLIC_PORT@ instead: that listener has
 # only the Talk site and a refusal for every other name.
-# Allowlist: anything not named here is 404 (/_synapse/admin, metrics and federation included).
-(novrin_talk_public) {
-	request_body {
-		max_size 101MiB
+#
+# Allowlist: anything not named here is 404 (/_synapse/admin, metrics and federation included). It looks
+# at the address exactly as the client sent it (orig_uri), because that is what is passed on and what
+# Synapse goes by. Caddy's own "path" matcher first decodes it and resolves "..", so a path could look
+# allowed to Caddy and be an admin path to Synapse, or the other way round.
+(novrin_talk_tls) {
+	tls {
+		protocols tls1.2 tls1.3
+		@ISSUER@
 	}
+}
+
+(novrin_talk_small_body) {
+	request_body {
+		max_size 2MiB
+	}
+}
+
+(novrin_talk_public) {
 	header {
 		X-Content-Type-Options nosniff
 		Strict-Transport-Security "max-age=31536000"
@@ -26,49 +40,73 @@
 			}
 		}
 	}
-	@novrin_talk_not_login not path /_matrix/client/api/v1/login /_matrix/client/r0/login /_matrix/client/v3/login
+	# Every version Synapse signs people in under (api/v1, r0, v3, unstable) and any it adds later.
+	@novrin_talk_not_login not vars_regexp {http.request.orig_uri} ^/_matrix/client/(api/v1|[^/?]+)/login(\?|$)
 	log_skip @novrin_talk_not_login
 
-	handle /.well-known/matrix/client {
+	@novrin_talk_wellknown vars_regexp {http.request.orig_uri} ^/\.well-known/matrix/client(\?|$)
+	handle @novrin_talk_wellknown {
 		header Access-Control-Allow-Origin *
 		header Content-Type application/json
 		respond `{"m.homeserver":{"base_url":"https://@SERVER_NAME@"},"org.matrix.msc4143.rtc_foci":[{"type":"livekit","livekit_service_url":"https://@SERVER_NAME@/livekit/jwt"}]}`
 	}
-	@novrin_talk_matrix path /_matrix/client/* /_matrix/media/*
-	handle @novrin_talk_matrix {
+
+	# The only place for a large body. forward_auth asks Synapse whether the token is good before any of
+	# the file is read. Slow is fine: Synapse hangs up only after 60 seconds without a single byte.
+	@novrin_talk_upload {
+		method POST PUT
+		header Authorization "Bearer *"
+		vars_regexp {http.request.orig_uri} ^/_matrix/media/((r0|v1|v3)/upload|v3/upload/[^/?#\\]+/[A-Za-z0-9_-]+)(\?|$)
+	}
+	handle @novrin_talk_upload {
+		forward_auth @SYNAPSE_UPSTREAM@ {
+			uri /_matrix/client/v3/account/whoami
+		}
+		request_body {
+			max_size 101MiB
+		}
 		reverse_proxy @SYNAPSE_UPSTREAM@
 	}
-	@novrin_talk_jwt path /livekit/jwt/sfu/get /livekit/jwt/get_token
+
+	# Refused: "//", a backslash, and "." or ".." as a path part, written plainly or percent-encoded.
+	# %2F by itself stays allowed: room aliases, state keys and old event ids may contain a slash.
+	@novrin_talk_matrix {
+		vars_regexp {http.request.orig_uri} ^/_matrix/(client|media)/[^?#]*(\?|$)
+		not vars_regexp {http.request.orig_uri} ^[^?]*(//|\\|%5[Cc]|(/|%2[Ff])(\.|%2[Ee]){1,2}(/|%2[Ff]|\?|$))
+	}
+	handle @novrin_talk_matrix {
+		import novrin_talk_small_body
+		reverse_proxy @SYNAPSE_UPSTREAM@
+	}
+	@novrin_talk_jwt vars_regexp {http.request.orig_uri} ^/livekit/jwt/(sfu/get|get_token)(\?|$)
 	handle @novrin_talk_jwt {
+		import novrin_talk_small_body
 		uri strip_prefix /livekit/jwt
 		reverse_proxy @JWT_UPSTREAM@
 	}
-	@novrin_talk_sfu path /livekit/sfu/rtc /livekit/sfu/rtc/*
+	@novrin_talk_sfu vars_regexp {http.request.orig_uri} ^/livekit/sfu/rtc(/[A-Za-z0-9_-]+)*(\?|$)
 	handle @novrin_talk_sfu {
+		import novrin_talk_small_body
 		uri strip_prefix /livekit/sfu
 		reverse_proxy @LIVEKIT_UPSTREAM@
 	}
-}
-
-https://@SERVER_NAME@:@PUBLIC_PORT@ {
-	# No HTTP/3: SELinux does not let Caddy take @PUBLIC_PORT@/udp, and Caddy would then not start at all.
-	bind 0.0.0.0 [::] {
-		protocols h1 h2
-	}
-	# The certificate serves both Talk blocks. Caddy refuses a name whose issuer is set twice.
-	tls {
-		protocols tls1.2 tls1.3
-		@ISSUER@
-	}
-	import novrin_talk_public
 	handle {
 		respond 404
 	}
 }
 
+https://@SERVER_NAME@:@PUBLIC_PORT@ {
+	# No HTTP/3: SELinux does not let Caddy take @PUBLIC_PORT@/udp, and Caddy would then not start at all.
+	bind "" {
+		protocols h1 h2
+	}
+	import novrin_talk_tls
+	import novrin_talk_public
+}
+
 # Any other name, a bare address or no name on that port: a throwaway certificate, then hang up.
 https://:@PUBLIC_PORT@ {
-	bind 0.0.0.0 [::] {
+	bind "" {
 		protocols h1 h2
 	}
 	tls @CONF@/refuse.crt @CONF@/refuse.key
@@ -76,32 +114,47 @@ https://:@PUBLIC_PORT@ {
 }
 
 # The same site on this machine's own HTTPS port, which the router must NOT forward: for devices at
-# home whose DNS gives the LAN address, and for lk-jwt-service, which alone may use the two extra paths.
-https://@SERVER_NAME@:443 {
+# home whose DNS gives the LAN address.
+https://@SERVER_NAME@:@HOME_PORT@ {
+	import novrin_talk_tls
 	import novrin_talk_public
-	@novrin_talk_twirp {
-		remote_ip @SUBNET@.0/24
-		path /livekit/sfu/twirp/*
+}
+
+# For lk-jwt-service only: what it asks LiveKit and Synapse, and nothing else. The firewall policy
+# novrin-talk turns the containers' connections to port 443 of their gateway, which is this machine, into
+# connections to @INNER_PORT@, and refuses them everything else here. Everyone else is cut off.
+https://@SERVER_NAME@:@INNER_PORT@ {
+	bind "" {
+		protocols h1 h2
 	}
-	handle @novrin_talk_twirp {
-		uri strip_prefix /livekit/sfu
-		reverse_proxy @LIVEKIT_UPSTREAM@
-	}
-	@novrin_talk_openid {
-		remote_ip @SUBNET@.0/24
-		path /_matrix/federation/v1/openid/userinfo
-	}
-	handle @novrin_talk_openid {
-		reverse_proxy @SYNAPSE_UPSTREAM@
-	}
-	@novrin_talk_wellknown {
-		remote_ip @SUBNET@.0/24
-		path /.well-known/matrix/server
-	}
-	handle @novrin_talk_wellknown {
-		respond `{"m.server":"@SERVER_NAME@:443"}`
+	import novrin_talk_tls
+	@novrin_talk_inside remote_ip @SUBNET@.0/24
+	handle @novrin_talk_inside {
+		import novrin_talk_small_body
+		@novrin_talk_twirp vars_regexp {http.request.orig_uri} ^/livekit/sfu/twirp/livekit\.RoomService/[A-Za-z]+$
+		handle @novrin_talk_twirp {
+			uri strip_prefix /livekit/sfu
+			reverse_proxy @LIVEKIT_UPSTREAM@
+		}
+		@novrin_talk_openid vars_regexp {http.request.orig_uri} ^/_matrix/federation/v1/openid/userinfo(\?|$)
+		handle @novrin_talk_openid {
+			reverse_proxy @SYNAPSE_UPSTREAM@
+		}
+		handle /.well-known/matrix/server {
+			respond `{"m.server":"@SERVER_NAME@:443"}`
+		}
+		handle {
+			respond 404
+		}
 	}
 	handle {
-		respond 404
+		abort
 	}
+}
+https://:@INNER_PORT@ {
+	bind "" {
+		protocols h1 h2
+	}
+	tls @CONF@/refuse.crt @CONF@/refuse.key
+	abort
 }

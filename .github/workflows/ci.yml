@@ -92,11 +92,13 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=invalid \
             -keyout "$RUNNER_TEMP/conf/refuse.key" -out "$RUNNER_TEMP/conf/refuse.crt"
           image=$(sed -n 's/^CADDY_IMAGE = "\(.*\)"/\1/p' server/tests/e2e.py)
-          # Like Novrin Server's Caddyfile, which the site is imported into.
-          printf '{\n\tlocal_certs\n}\nimport /talk.caddyfile\n' >"$RUNNER_TEMP/Caddyfile"
-          podman run --rm -v "$RUNNER_TEMP/conf:/conf:ro" -v "$RUNNER_TEMP/Caddyfile:/Caddyfile:ro" \
-            -v "$RUNNER_TEMP/out/novrin-talk.caddyfile:/talk.caddyfile:ro" \
-            "$image" caddy validate --config /Caddyfile --adapter caddyfile
+          # Imported into a Caddyfile like Novrin Server's, and into one without local_certs.
+          for global in '{\n\tlocal_certs\n}\n' ''; do
+            printf "${global}import /talk.caddyfile\nhome.local {\n\trespond hi\n}\n" >"$RUNNER_TEMP/Caddyfile"
+            podman run --rm -v "$RUNNER_TEMP/conf:/conf:ro" -v "$RUNNER_TEMP/Caddyfile:/Caddyfile:ro" \
+              -v "$RUNNER_TEMP/out/novrin-talk.caddyfile:/talk.caddyfile:ro" \
+              "$image" caddy validate --config /Caddyfile --adapter caddyfile
+          done
 
       - name: End to end
         run: server/tests/e2e.py

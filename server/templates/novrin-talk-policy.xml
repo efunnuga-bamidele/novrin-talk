@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Written by Novrin Talk's install.sh. Podman puts container networks into firewalld's trusted zone, so
+     without this policy the Talk containers could open every port of this machine. Rules only name the
+     Talk network, so nothing else is affected. -->
+<policy target="CONTINUE" priority="-100">
+  <short>Novrin Talk (containers)</short>
+  <description>What the Talk containers may reach on this machine: name lookups, and the Talk listener made for them. Everything else is refused.</description>
+  <ingress-zone name="ANY"/>
+  <egress-zone name="HOST"/>
+  <rule family="ipv4" priority="-10">
+    <source address="@SUBNET@.0/24"/>
+    <destination address="@SUBNET@.1"/>
+    <forward-port port="443" protocol="tcp" to-port="@INNER_PORT@"/>
+  </rule>
+  <rule family="ipv4" priority="-10">
+    <source address="@SUBNET@.0/24"/>
+    <destination address="@SUBNET@.1"/>
+    <port port="@INNER_PORT@" protocol="tcp"/>
+    <accept/>
+  </rule>
+  <rule family="ipv4" priority="-10">
+    <source address="@SUBNET@.0/24"/>
+    <destination address="@SUBNET@.1"/>
+    <service name="dns"/>
+    <accept/>
+  </rule>
+  <rule family="ipv4" priority="10">
+    <source address="@SUBNET@.0/24"/>
+    <reject/>
+  </rule>
+</policy>
