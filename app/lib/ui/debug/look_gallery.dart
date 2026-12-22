@@ -345,6 +345,7 @@ class _List extends ConsumerWidget {
           ),
           PopupMenuButton<VoidCallback>(
             tooltip: 'Look',
+            popUpAnimationStyle: TalkMotion.style(context),
             icon: const Icon(Icons.tune_rounded),
             onSelected: (change) => change(),
             itemBuilder: (context) => [

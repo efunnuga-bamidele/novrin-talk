@@ -10,6 +10,7 @@ void main() {
   testWidgets('the app shows its name', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(await talkApp());
+    await tester.pump();
 
     expect(find.text('Novrin Talk'), findsOneWidget);
     expect(

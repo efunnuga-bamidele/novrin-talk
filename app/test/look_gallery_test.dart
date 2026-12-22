@@ -18,6 +18,8 @@ void main() {
     addTearDown(tester.view.reset);
     addTearDown(tester.platformDispatcher.clearAllTestValues);
     await tester.pumpWidget(await talkApp());
+    await tester.pump();
+    await tester.ensureVisible(find.text('See the look'));
     await tester.tap(find.text('See the look'));
     await tester.pumpAndSettle();
   }

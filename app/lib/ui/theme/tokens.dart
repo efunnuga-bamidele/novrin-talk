@@ -45,6 +45,12 @@ abstract final class TalkMotion {
 
   static Duration duration(BuildContext context, Duration full) =>
       reduced(context) ? Duration.zero : full;
+
+  /// For everything that opens over the page: menus, dialogs and sheets take
+  /// this as an argument, because no theme can set it for them.
+  /// `test/reduce_motion_test.dart` checks that each one in the app does.
+  static AnimationStyle? style(BuildContext context) =>
+      reduced(context) ? AnimationStyle.noAnimation : null;
 }
 
 /// Every colour of one style in one brightness.
