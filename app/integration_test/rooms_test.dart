@@ -3,7 +3,11 @@
 @Timeout(Duration(minutes: 3))
 library;
 
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:integration_test/integration_test.dart';
 import 'package:matrix/matrix.dart' as matrix;
 import 'package:novrin_talk/core/rooms.dart';
@@ -44,6 +48,20 @@ class Person {
 Future<List<Person>> people(int count) async => [
   for (final user in await createUsers(count)) Person(user),
 ];
+
+/// Notes the path of each request.
+class Recorder extends http.BaseClient {
+  Recorder(this.inner, this.paths);
+
+  final http.Client inner;
+  final List<String> paths;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    paths.add(request.url.path);
+    return inner.send(request);
+  }
+}
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -182,6 +200,80 @@ void main() {
 
     await b.rooms.declineInvite(id);
     await waitFor(() => b.chat(id) == null, what: 'the row to go');
+  });
+
+  test('nothing readable is sent to a room that is not encrypted', () async {
+    final [a, b] = await people(2);
+    final open = await a.raw.createRoom(
+      name: 'Open',
+      preset: matrix.CreateRoomPreset.privateChat,
+    );
+    await a.joined(open);
+    final room = a.room(open)!;
+    final created = await room.setName('Open house');
+
+    final requests = <String>[];
+    a.raw.httpClient = Recorder(a.raw.httpClient, requests);
+    final file = matrix.MatrixFile(bytes: Uint8List(9), name: 'secret.txt');
+    for (final MapEntry(key: what, value: send) in {
+      'text': () => room.sendTextEvent('secret'),
+      'text, not displayed': () =>
+          room.sendTextEvent('secret', displayPendingEvent: false),
+      'edit': () => room.sendTextEvent('secret', editEventId: created),
+      'reaction': () => room.sendReaction(created, 'secret'),
+      'file': () => room.sendFileEvent(file),
+      'reason': () => room.redactEvent(created, reason: 'secret'),
+      'reason, with edits': () =>
+          a.raw.redactEventWithRelTypes(open, created, 'txn', reason: 'secret'),
+      'request': () => a.raw.sendMessage(open, 'm.room.message', 'txn1', {
+        'msgtype': 'm.text',
+        'body': 'secret',
+      }),
+      'readable content called encrypted': () => a.raw.sendMessage(
+        open,
+        'm.room.encrypted',
+        'txn2',
+        {'body': 'secret'},
+      ),
+      'unknown room': () => a.raw.sendMessage(
+        const matrix.RoomId('!unknown'),
+        'm.room.message',
+        'txn3',
+        {'body': 'secret'},
+      ),
+    }.entries) {
+      final watch = Stopwatch()..start();
+      await expectLater(send(), throwsA(isA<RoomNotEncrypted>()), reason: what);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)), reason: what);
+    }
+    expect(requests.where((path) => path.contains('/upload')), isEmpty);
+
+    // What holds no message is as before.
+    await room.setTyping(false);
+    final renamed = await room.setName('Still open');
+    await a.raw.redactEvent(open, renamed, 'txn4');
+    final events = await a.raw.getRoomEvents(
+      open,
+      matrix.Direction.b,
+      limit: 50,
+    );
+    expect(jsonEncode(events.toJson()), isNot(contains('secret')));
+
+    // In an encrypted one, only what is encrypted is sent.
+    final id = await a.rooms.startDirectChat(b.id);
+    await b.joined(id);
+    final chat = a.rooms.encryptedRoom(id);
+    final said = await chat.sendTextEvent('secret');
+    await chat.sendReaction(matrix.EventId(said!), 'x');
+    await chat.sendFileEvent(file);
+    await expectLater(
+      a.raw.sendMessage(chat.id, 'm.room.message', 'txn5', {'body': 'secret'}),
+      throwsA(isA<RoomNotEncrypted>()),
+    );
+    await waitFor(
+      () => b.chat(id)?.lastMessageKind == PreviewKind.file,
+      what: 'the encrypted file',
+    );
   });
 
   test('a group always keeps an admin', () async {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -15,6 +16,7 @@ import 'pending_registration.dart';
 import 'server_address.dart';
 import 'store.dart';
 import 'talk_auth_error.dart';
+import 'talk_room_error.dart';
 
 export 'store.dart' show TalkStoreError;
 export 'talk_auth_error.dart';
@@ -579,7 +581,35 @@ class _SdkClient extends matrix.Client {
     required super.database,
     required http.Client super.httpClient,
     super.logLevel,
-  }) : super(onSoftLogout: (client) => (client as _SdkClient)._reject());
+  }) : super(onSoftLogout: (client) => (client as _SdkClient)._reject()) {
+    httpClient = _EncryptedRoomsOnly(httpClient, _isEncrypted);
+  }
+
+  /// False too if the room or its encryption isn't known.
+  bool _isEncrypted(String roomId) =>
+      getRoomById(matrix.RoomId(roomId))?.encryptionAlgorithm ==
+      matrix.AlgorithmTypes.megolmV1AesSha2;
+
+  /// The SDK reports what it is about to send as a sync of its own. A file has
+  /// to be refused here: it is uploaded, readable, before its message is sent.
+  @override
+  Future<void> handleSync(
+    matrix.SyncUpdate sync, {
+    matrix.Direction? direction,
+  }) async {
+    for (final MapEntry(key: roomId, value: room)
+        in (sync.rooms?.join ?? const {}).entries) {
+      final sending = (room.timeline?.events ?? const []).any(
+        (event) =>
+            event.unsigned?[matrix.messageSendingStatusKey] ==
+            matrix.EventStatus.sending.intValue,
+      );
+      if (sync.nextBatch.isEmpty && sending && !_isEncrypted(roomId)) {
+        throw _NotSentUnencrypted();
+      }
+    }
+    await super.handleSync(sync, direction: direction);
+  }
 
   /// Whether the session being started is a new one.
   bool startingNew = false;
@@ -624,4 +654,65 @@ class _SdkClient extends matrix.Client {
     closed = true;
     return super.dispose(closeDatabase: closeDatabase);
   }
+}
+
+/// Refuses to send readable text, files, reactions or reasons to a room that
+/// isn't known to be encrypted, where the SDK would send them as they are.
+///
+/// Done on the requests because some calls of the SDK that send to a room are
+/// extension methods, which can't be overridden.
+class _EncryptedRoomsOnly extends http.BaseClient {
+  _EncryptedRoomsOnly(this._inner, this._isEncrypted);
+
+  final http.Client _inner;
+  final bool Function(String roomId) _isEncrypted;
+
+  /// What the SDK leaves readable in encrypted rooms as well.
+  static const _neverEncrypted = {
+    matrix.EventTypes.Reaction,
+    matrix.EventTypes.GroupCallMemberReaction,
+  };
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!_mayBeSent(request)) throw _NotSentUnencrypted();
+    return _inner.send(request);
+  }
+
+  bool _mayBeSent(http.BaseRequest request) {
+    // .../rooms/{room}/send/{type}/{id} or .../rooms/{room}/redact/{event}/{id}
+    final path = request.url.pathSegments;
+    final at = path.length - 5;
+    if (at < 0 || path[at] != 'rooms') return true;
+    final [room, action, type, _] = path.sublist(at + 1);
+    if (action != 'send' && action != 'redact') return true;
+    final content =
+        jsonDecode((request as http.Request).body) as Map<String, Object?>;
+    if (action == 'redact') {
+      return content.keys.every((key) => key == 'with_rel_types') ||
+          _isEncrypted(room);
+    }
+    if (type == matrix.EventTypes.Encrypted) {
+      return content['algorithm'] == matrix.AlgorithmTypes.megolmV1AesSha2 &&
+          content['ciphertext'] is String;
+    }
+    return _neverEncrypted.contains(type) && _isEncrypted(room);
+  }
+
+  @override
+  void close() => _inner.close();
+}
+
+/// The SDK tries again for a minute, and then says nothing, unless the error
+/// is a refusal by the server.
+class _NotSentUnencrypted extends matrix.MatrixException
+    implements RoomNotEncrypted {
+  _NotSentUnencrypted()
+    : super.fromJson({
+        'errcode': 'M_FORBIDDEN',
+        'error': const RoomNotEncrypted().message,
+      });
+
+  @override
+  String get message => errorMessage;
 }
