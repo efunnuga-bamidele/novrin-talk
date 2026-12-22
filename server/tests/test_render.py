@@ -136,9 +136,9 @@ class Install(unittest.TestCase):
             *--remove-rich-rule=*) f="{self.live}/${{2#--policy=}}"; grep -vxF "${{3#--remove-rich-rule=}}" "$f" >"$f.new"; mv "$f.new" "$f";;
             esac""")
 
-    def install(self, *args):
+    def install(self, *args, answer=""):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TALK_ROOT=str(self.root))
-        return subprocess.run([SERVER / "install.sh", *args], capture_output=True, text=True, env=env, input="")
+        return subprocess.run([SERVER / "install.sh", *args], capture_output=True, text=True, env=env, input=answer)
 
     def tree(self):
         return {p.relative_to(self.root).as_posix(): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
@@ -186,6 +186,35 @@ class Install(unittest.TestCase):
         self.assertNotIn(self.SITE, left)
         self.assertIn("var/lib/novrin-talk/secrets/synapse.yaml", left)
         self.assertFalse([n for n in left if "containers/systemd" in n])
+
+    def test_delete_data_leaves_nothing_here_and_says_what_is_left_elsewhere(self):
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        nightly = self.root / "var/lib/novrin-server"
+        (nightly / "novrin-talk").mkdir(parents=True)
+        for name in ("novrin-talk/talk.tar", "novrin-talk/.talk.tar.partial", "novrin-talk/.talk.tar.db", "other-app.sql"):
+            (nightly / name).write_text("data")
+        (self.root / "var/log/caddy/novrin-talk-login-2026-12-01.log").write_text("old sign-ins")
+        before = self.tree()
+        for answer in ("", "\n", "yes\n", "talk.example.com\n"):
+            with self.subTest(answer):
+                self.assertNotEqual(self.install("--uninstall", "--delete-data", answer=answer).returncode, 0)
+                self.assertEqual(self.tree(), before)
+        done = self.install("--uninstall", "--delete-data", answer=NAME + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([n for n in self.tree() if "talk" in n], [])
+        self.assertTrue((nightly / "other-app.sql").exists())
+        self.assertFalse((nightly / "novrin-talk").exists())
+        self.assertIn("NOT deleted", done.stdout)
+        self.assertIn("restic rewrite --forget --exclude /var/lib/novrin-server/novrin-talk\n", done.stdout)
+
+    def test_delete_data_does_not_follow_a_link(self):
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        state, elsewhere = self.root / "var/lib/novrin-talk", self.root / "elsewhere"
+        state.rename(elsewhere)
+        state.symlink_to(elsewhere)
+        done = self.install("--uninstall", "--delete-data", answer=NAME + "\n")
+        self.assertIn("is a link", done.stderr)
+        self.assertTrue((elsewhere / "secrets/synapse.yaml").exists())
 
     def test_policy_loaded_at_boot_is_changed_in_place(self):
         self.policies = "novrin-talk allow-host-ipv6"

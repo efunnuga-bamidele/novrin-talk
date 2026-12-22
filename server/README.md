@@ -59,6 +59,12 @@ sudo talk-admin backup /path/talk.tar     # accounts, messages, media and keys; 
 sudo talk-admin restore /path/talk.tar    # refuses a server with accounts unless --overwrite
 ```
 
+A restore stops Synapse and ends with it running on the restored data or, if anything goes wrong, on the old.
+`--overwrite` first writes everything that is here now to `/var/lib/novrin-talk/before-restore/` and prints the
+file's name; restoring that file with `--overwrite` undoes the restore. It takes as much space as the media.
+Delete it when you no longer need it. Losing power in the moment of the swap is the one case it does not undo by
+itself: then restore the safety copy.
+
 The file holds the server's keys: whoever has it can become this server. If Novrin Server's nightly backup
 exists, `install.sh` adds a fresh archive to it (`/var/lib/novrin-server/novrin-talk/talk.tar`), which
 takes as much disk space as the media again.
@@ -69,8 +75,16 @@ the router forwards. Turn the old one off first; two servers must not run under 
 ## Uninstall
 
 `sudo server/install.sh --uninstall` removes everything but the data (`/var/lib/novrin-talk`) and
-`/etc/novrin-talk`. `--delete-data` removes those too, after you type the name. Remove the router
-forwards yourself.
+`/etc/novrin-talk`, and the last nightly archive. `--delete-data` removes those too, with the safety copies and
+the sign-in log, after you type the name. It cannot reach older copies: they stay in the restic snapshots and in
+every backup file you made. For the snapshots, in each restic repository:
+
+```sh
+restic rewrite --forget --exclude /var/lib/novrin-server/novrin-talk   # out of every snapshot; the rest stays
+restic prune                                                           # frees the space
+```
+
+Remove the router forwards yourself.
 
 ## How it is closed off
 

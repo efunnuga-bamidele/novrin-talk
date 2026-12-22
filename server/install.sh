@@ -8,7 +8,8 @@
 # Safe to run again: secrets and data are kept, and the files are written again.
 # --zone: the firewalld zone that gets the ports, instead of the one your home network is in.
 # --dry-run prints every step and changes nothing. --uninstall keeps /var/lib/novrin-talk (messages,
-# media, secrets); --delete-data removes that too, after you type the server name.
+# media, secrets) and the archive for the nightly backup; --delete-data removes those too, after you type
+# the server name. Copies in restic snapshots and elsewhere stay: it says how to remove them.
 set -euo pipefail
 
 HERE=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -20,6 +21,7 @@ LOG=$ROOT/var/log/caddy/novrin-talk-login.log
 JAIL=$ROOT/etc/fail2ban/jail.d/novrin-talk.local
 FILTER=$ROOT/etc/fail2ban/filter.d/novrin-talk.conf
 BACKUP_DROPIN=$ROOT/etc/systemd/system/novrin-backup.service.d/50-novrin-talk.conf
+NIGHTLY=$ROOT/var/lib/novrin-server/novrin-talk # talk.tar, for the nightly backup
 POLICY=$ROOT/etc/firewalld/policies/novrin-talk.xml
 ADMIN=$ROOT/usr/local/bin/talk-admin
 ADDRESS=$ROOT/usr/local/libexec/novrin-talk-address
@@ -146,11 +148,17 @@ set_live_rules() {
 }
 policy_subnet() { sed -n 's/.*<source address="\([^"]*\)".*/\1/p' "$1" | head -n 1; }
 
+delete_folder() { # one of this script's own folders, and never through a link
+  case $1 in "$STATE" | "$CONF") ;; *) die "not a folder of Novrin Talk: $1" ;; esac
+  [[ ! -L $1 ]] || die "$1 is a link. Look at it and delete it yourself"
+  [[ ! -d $1 ]] || run rm -r --one-file-system --interactive=never -- "$1"
+}
+
 if ((uninstall)); then
   say "Remove Novrin Talk${installed:+ ($installed)}"
   if ((delete && !dry)); then
     [[ -n $installed ]] || die "no server name is recorded in $CONF; delete $STATE yourself"
-    read -rp "This deletes every account, message and file. It cannot be undone. Type $installed: " answer
+    read -rp "This deletes every account, message and file, the server's keys, the safety copies and the nightly archive on this machine. It cannot be undone. Type $installed: " answer
     [[ $answer == "$installed" ]] || die "nothing was removed"
   fi
   say "Caddy: take the Talk site out"
@@ -182,8 +190,24 @@ if ((uninstall)); then
       run firewall-cmd -q --zone="$zone" --remove-port="$port" || true
     done <"$CONF/firewall-ports"
   fi
-  if ((delete)); then run rm -rf "$STATE" "$CONF"; else
+  if ((delete)); then
+    say "Data: $STATE, $CONF, $NIGHTLY and the sign-in log"
+    delete_folder "$STATE"
+    run rm -f -- "$NIGHTLY/talk.tar" "$NIGHTLY/.talk.tar.partial" "$NIGHTLY/.talk.tar.db" "$LOG" "${LOG%.log}"-*
+    [[ ! -d $NIGHTLY || -L $NIGHTLY ]] || run rmdir -- "$NIGHTLY" || true
+    delete_folder "$CONF"
+    cat <<TEXT
+
+NOT deleted, because this script cannot reach it all: older copies of the messages, media and server keys in
+ - the nightly backup's restic snapshots. In every restic repository, with its password at hand:
+       restic rewrite --forget --exclude /var/lib/novrin-server/novrin-talk
+       restic prune
+   The first takes the Talk archive out of every snapshot and leaves the rest, the second frees the space.
+ - every file made with "talk-admin backup", and wherever you copied one. Delete those yourself.
+TEXT
+  else
     run rm -f "$CONF/firewall-ports"
+    [[ ! -f $NIGHTLY/talk.tar ]] || echo "Kept: $NIGHTLY/talk.tar, the last archive for the nightly backup. It has the messages and keys."
     echo "Kept: $STATE and $CONF. Running install.sh --server-name ${installed:-NAME} brings everything back."
   fi
   echo "Remove the router's port forwards yourself."
