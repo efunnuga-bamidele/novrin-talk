@@ -42,4 +42,42 @@ void main() {
       contains('<key>CFBundleName</key>\n\t<string>Novrin Talk</string>'),
     );
   });
+
+  test('release builds may use the network', () {
+    expect(
+      read('android/app/src/main/AndroidManifest.xml'),
+      contains('<uses-permission android:name="android.permission.INTERNET"/>'),
+    );
+    for (final build in ['DebugProfile', 'Release']) {
+      expect(
+        read('macos/Runner/$build.entitlements'),
+        contains('<key>com.apple.security.network.client</key>\n\t<true/>'),
+        reason: build,
+      );
+    }
+  });
+
+  // The store's key never leaves the device's keystore, so a store restored
+  // from a backup could not be opened.
+  test('Android keeps the store out of backups and device transfers', () {
+    final manifest = read('android/app/src/main/AndroidManifest.xml');
+    expect(manifest, contains('android:allowBackup="false"'));
+    expect(
+      manifest,
+      contains('android:dataExtractionRules="@xml/data_extraction_rules"'),
+    );
+    final rules = read(
+      'android/app/src/main/res/xml/data_extraction_rules.xml',
+    );
+    for (final section in ['cloud-backup', 'device-transfer']) {
+      final body = rules.split('<$section>')[1].split('</$section>')[0];
+      for (final domain in ['root', 'file', 'database', 'sharedpref']) {
+        expect(
+          body,
+          contains('<exclude domain="$domain" path="."/>'),
+          reason: section,
+        );
+      }
+    }
+  });
 }
