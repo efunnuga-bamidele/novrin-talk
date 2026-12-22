@@ -2,11 +2,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:novrin_talk/config.dart';
-import 'package:novrin_talk/main.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'support/talk_app.dart';
 
 void main() {
   testWidgets('the app shows its name', (tester) async {
-    await tester.pumpWidget(const TalkApp());
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(await talkApp());
 
     expect(find.text('Novrin Talk'), findsOneWidget);
     expect(
