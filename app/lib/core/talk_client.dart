@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart' as matrix;
 // ignore: implementation_imports, the SDK throws it but does not export it.
 import 'package:matrix/src/utils/client_init_exception.dart' as matrix;
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:vodozemac/vodozemac.dart' as vodozemac;
 
@@ -45,6 +46,14 @@ class TalkClient {
     };
   }
 
+  /// The clients that are open or being opened, by the path of their store. One
+  /// that was closed stays until the next [open].
+  static final _clients = <String, Future<TalkClient>>{};
+
+  /// The paths of [_clients] that are not open yet. They may not have the lock
+  /// of the store so far.
+  static final _opening = <String>{};
+
   final _SdkClient _raw;
   final PendingRegistrations _pending;
   final SecureHttpClient _http;
@@ -63,6 +72,11 @@ class TalkClient {
 
   /// Opens the store, without contacting any server. Call [restore] next.
   ///
+  /// There is one client for a store at a time. While it is being opened or in
+  /// use, further calls return the same one, whatever else they are given, and
+  /// a [dispose] closes it for all of them. While it is being closed, they wait
+  /// and then open a new one.
+  ///
   /// Throws a [TalkStoreError], or [EncryptionUnavailable]. The store is in
   /// the app's own data directory unless [directory] is given.
   static Future<TalkClient> open({
@@ -71,7 +85,82 @@ class TalkClient {
     Directory? directory,
     @visibleForTesting
     Future<void> Function() initEncryption = flutter_vodozemac.init,
+    @visibleForTesting http.Client? transport,
   }) async {
+    try {
+      directory ??= await getApplicationSupportDirectory();
+      final path = '${directory.path}/$name.db';
+      while (_clients.containsKey(path)) {
+        final current = _clients[path]!;
+        final client = await current;
+        final closed = client._disposed ?? client._raw.closing;
+        if (closed == null) return client;
+        // Whoever closed it gets the error, if there is one.
+        await closed.then((_) {}, onError: (_) {});
+        if (identical(_clients[path], current)) _clients.remove(path);
+      }
+
+      final client = _open(name, keys, directory, initEncryption, transport);
+      _clients[path] = client;
+      _opening.add(path);
+      try {
+        return await client;
+      } catch (_) {
+        if (identical(_clients[path], client)) _clients.remove(path);
+        rethrow;
+      } finally {
+        _opening.remove(path);
+      }
+    } on FileSystemException {
+      throw const StorageUnavailable();
+    } on MissingPlatformDirectoryException {
+      throw const StorageUnavailable();
+    } on DatabaseException {
+      throw const StorageUnavailable();
+    }
+  }
+
+  /// Deletes the store that [open] opens with the same arguments, and its key:
+  /// the account's session, messages and message keys on this device. They are
+  /// lost for good, so ask the person first. This is the way out when the store
+  /// can't be opened any more; nothing in core calls it. If it opens, use
+  /// [logout], which also tells the server.
+  ///
+  /// Afterwards [open] gives a new, signed-out client.
+  ///
+  /// Throws [StoreInUse] while there is a client for the store, here or in
+  /// another process, [KeystoreUnavailable] or [StorageUnavailable]. Nothing
+  /// was deleted then. Throws [StoreNotDeleted] if it stopped halfway: [open]
+  /// may work already, and calling this again finishes it.
+  static Future<void> deleteStore({
+    String name = 'novrin_talk',
+    StoreKeyProvider? keys,
+    Directory? directory,
+  }) async {
+    try {
+      directory ??= await getApplicationSupportDirectory();
+      if (_opening.contains('${directory.path}/$name.db')) {
+        throw const StoreInUse();
+      }
+      await deleteTalkStore(
+        name,
+        keys ?? SecureStorageKeyProvider(),
+        directory: directory,
+      );
+    } on FileSystemException {
+      throw const StorageUnavailable();
+    } on MissingPlatformDirectoryException {
+      throw const StorageUnavailable();
+    }
+  }
+
+  static Future<TalkClient> _open(
+    String name,
+    StoreKeyProvider? keys,
+    Directory directory,
+    Future<void> Function() initEncryption,
+    http.Client? transport,
+  ) async {
     if (!vodozemac.isInitialized()) {
       try {
         await initEncryption();
@@ -89,7 +178,7 @@ class TalkClient {
       keys ?? SecureStorageKeyProvider(),
       directory: directory,
     );
-    final httpClient = SecureHttpClient();
+    final httpClient = SecureHttpClient(transport);
     try {
       return TalkClient._(
         _SdkClient(
@@ -131,15 +220,31 @@ class TalkClient {
   /// Finds the server and checks that it answers. Needed before [register] and
   /// [login], but not before [restore], nor after the server ended the session.
   ///
+  /// In [SessionState.signedOutByServer] only the server of that account is
+  /// accepted: the one its session came from, or the one that the domain of its
+  /// user ID points to. Throws [OtherServer] for any other.
+  ///
   /// Throws a [StateError] while signed in.
   Future<void> connect(String serverName) => _exclusive(() async {
     await _requireNoSession();
     final url = await discoverHomeserver(parseServerAddress(serverName), _http);
+    if (_raw.rejected) await _requireOwnServer(url);
     // Not with the SDK's client, which would take over the address and so send
     // it the token of a session.
-    await matrix.MatrixApi(homeserver: url, httpClient: _http).getVersions();
+    final api = _Api(homeserver: url, httpClient: _http);
+    if (!await _supportsVersionOf(api)) throw const ServerUnreachable();
     _server = url;
   });
+
+  static Future<bool> _supportsVersionOf(matrix.MatrixApi api) async {
+    try {
+      final answer = await api.getVersions();
+      return answer.versions.any(matrix.Client.supportedVersions.contains);
+    } on TypeError {
+      // JSON, but not what a Matrix server answers.
+      return false;
+    }
+  }
 
   /// Creates an account with a single-use [inviteCode] and signs in.
   ///
@@ -157,7 +262,7 @@ class TalkClient {
     final code = inviteCode.trim();
     final server = await _serverForSignIn();
     if (_raw.rejected) throw OtherAccountOnDevice(_raw.userID!.localpart);
-    final api = matrix.MatrixApi(homeserver: server, httpClient: _http);
+    final api = _Api(homeserver: server, httpClient: _http);
 
     final account = await _createAccount(api, server, code, username, password);
     api.accessToken = account.accessToken;
@@ -178,10 +283,7 @@ class TalkClient {
   /// with all its messages and keys, and throws [OtherAccountOnDevice] if it is
   /// another user who signs in.
   Future<void> login(String username, String password) => _exclusive(() async {
-    final api = matrix.MatrixApi(
-      homeserver: await _serverForSignIn(),
-      httpClient: _http,
-    );
+    final api = _Api(homeserver: await _serverForSignIn(), httpClient: _http);
     final keptUser = _raw.rejected ? _raw.userID : null;
     final account = await api.login(
       matrix.AuthenticationTypes.password,
@@ -296,6 +398,11 @@ class TalkClient {
 
   Future<void> _restore() async {
     try {
+      final stored = await _raw.database.getClient(_raw.clientName);
+      if (stored?['token'] != null && stored?['olm_account'] == null) {
+        // The SDK would make new keys and overwrite those of this device.
+        throw const SessionUnreadable();
+      }
       await _raw.init(
         waitForFirstSync: false,
         onInitStateChanged: _requireEncryption,
@@ -323,6 +430,15 @@ class TalkClient {
   Future<void> _requireNoSession() async {
     await _ensureRestored();
     if (_raw.isLogged()) throw StateError('already signed in');
+  }
+
+  /// The next sign-in sends a password to [url], and hands it the kept session
+  /// if it answers with the same user ID. Any server can do that.
+  Future<void> _requireOwnServer(Uri url) async {
+    if (url == _raw.homeserver) return;
+    final domain = _raw.userID!.domain!;
+    final own = await discoverHomeserver(parseServerAddress(domain), _http);
+    if (url != own) throw OtherServer(domain);
   }
 
   Future<Uri> _serverForSignIn() async {
@@ -362,6 +478,12 @@ class TalkClient {
             await _pending.remove(server, code);
             rethrow;
           }
+          final next = _nextStage(e);
+          if (next == null) {
+            // It can't be finished, so nothing of it is kept.
+            await _pending.remove(server, code);
+            throw const AuthRefused('M_UNRECOGNIZED');
+          }
           // Saved before the code is sent: from then on the server accepts the
           // code in this session only.
           pending ??= await _pending.add(
@@ -370,10 +492,8 @@ class TalkClient {
             session: session,
             password: password,
           );
-          final next = _nextStage(e);
-          if (next == null || next == auth?.type) {
-            throw const AuthRefused('M_UNRECOGNIZED');
-          }
+          // Not accepted. The session may hold the code all the same.
+          if (next == auth?.type) throw const AuthRefused('M_UNRECOGNIZED');
           auth = matrix.AuthenticationData(
             type: next,
             session: session,
@@ -570,10 +690,30 @@ class TalkClient {
       error is matrix.ClientInitException ? error.originalException : error;
 }
 
+/// Keeps the headers of a refusal for asking too often, which the SDK drops:
+/// [mapAuthError] looks there for the time to wait.
+mixin _KeepsRetryAfter on matrix.MatrixApi {
+  @override
+  Never unexpectedResponse(http.BaseResponse response, Uint8List body) {
+    try {
+      super.unexpectedResponse(response, body);
+    } on matrix.MatrixException catch (e) {
+      if (response.statusCode == 429) {
+        e.response = http.Response('', 429, headers: response.headers);
+      }
+      rethrow;
+    }
+  }
+}
+
+class _Api extends matrix.MatrixApi with _KeepsRetryAfter {
+  _Api({super.homeserver, super.httpClient});
+}
+
 /// The SDK empties the store whenever a session fails to start or the server
 /// rejects it, and with it the only copy of the account's message keys. This
 /// one does so only for a new session, which has none yet, and at logout.
-class _SdkClient extends matrix.Client {
+class _SdkClient extends matrix.Client with _KeepsRetryAfter {
   _SdkClient(
     super.clientName, {
     required super.database,
@@ -589,7 +729,10 @@ class _SdkClient extends matrix.Client {
   bool rejected = false;
   void Function()? onRejected;
 
-  bool closed = false;
+  /// Completes when the store is closed. Null while the client is in use.
+  Future<void>? closing;
+
+  bool get closed => closing != null;
 
   @override
   bool isLogged() => super.isLogged() && !rejected;
@@ -620,8 +763,6 @@ class _SdkClient extends matrix.Client {
   }
 
   @override
-  Future<void> dispose({bool closeDatabase = true}) {
-    closed = true;
-    return super.dispose(closeDatabase: closeDatabase);
-  }
+  Future<void> dispose({bool closeDatabase = true}) =>
+      closing ??= super.dispose(closeDatabase: closeDatabase);
 }

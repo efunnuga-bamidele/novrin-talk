@@ -1,3 +1,5 @@
+import 'dart:io' show HttpDate, HttpException;
+
 import 'package:matrix/matrix.dart' show MatrixException;
 
 /// Why connecting, registering or logging in failed, with a [message] that can
@@ -39,8 +41,12 @@ class WrongPassword extends TalkAuthError {
 }
 
 class TooManyAttempts extends TalkAuthError {
-  const TooManyAttempts()
+  const TooManyAttempts({this.retryAfter})
     : super('Too many attempts. Wait a few minutes and try again.');
+
+  /// How long the server asks to wait, from nothing to an hour. Null if it did
+  /// not say.
+  final Duration? retryAfter;
 }
 
 class ServerUnreachable extends TalkAuthError {
@@ -97,6 +103,19 @@ class OtherAccountOnDevice extends TalkAuthError {
   final String username;
 }
 
+/// The server ended the session on this device, and `TalkClient.connect` was
+/// given a server that the account does not belong to.
+class OtherServer extends TalkAuthError {
+  const OtherServer(this.serverName)
+    : super(
+        'The account on this device belongs to $serverName. Connect to that '
+        'server, or log out first to delete its messages.',
+      );
+
+  /// The domain of the account's user ID.
+  final String serverName;
+}
+
 /// A refusal without a class of its own.
 class AuthRefused extends TalkAuthError {
   const AuthRefused(this.code) : super('The server refused this ($code).');
@@ -112,11 +131,35 @@ TalkAuthError mapAuthError(MatrixException e) => switch (e.errcode) {
   'M_USER_IN_USE' => const UsernameTaken(),
   'M_INVALID_USERNAME' => const UsernameInvalid(),
   'M_FORBIDDEN' => const WrongPassword(),
-  'M_LIMIT_EXCEEDED' => const TooManyAttempts(),
+  'M_LIMIT_EXCEEDED' => TooManyAttempts(retryAfter: _retryAfter(e)),
   final code => AuthRefused(
     code.length <= 64 && _errorCode.hasMatch(code) ? code : 'M_UNKNOWN',
   ),
 };
+
+Duration? _retryAfter(MatrixException e) {
+  final milliseconds = switch (e.raw['retry_after_ms']) {
+    final num inBody => inBody,
+    _ => _parseRetryAfter(e.response?.headers['retry-after']),
+  };
+  if (milliseconds == null) return null;
+  // Before it is rounded: a number in JSON can be infinite.
+  final limited = milliseconds.clamp(0, Duration.millisecondsPerHour);
+  return Duration(milliseconds: limited.round());
+}
+
+/// The milliseconds that the header, a number of seconds or a date, stands for.
+num? _parseRetryAfter(String? header) {
+  if (header == null) return null;
+  if (_digits.hasMatch(header)) return num.parse(header) * 1000.0;
+  try {
+    return HttpDate.parse(header).difference(DateTime.now()).inMilliseconds;
+  } on HttpException {
+    return null;
+  }
+}
+
+final _digits = RegExp(r'^[0-9]+$');
 
 /// The server can send any text as a code, and [AuthRefused] shows it.
 final _errorCode = RegExp(r'^M_[A-Z_]+$');
