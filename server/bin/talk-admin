@@ -24,6 +24,7 @@ import re
 import secrets
 import shutil
 import signal
+import string
 import subprocess
 import sys
 import tarfile
@@ -132,8 +133,10 @@ def cmd_invite(args):
     if args.uses < 1 or args.days < 1:
         die("--uses and --days must be at least 1")
     expiry = int((time.time() + args.days * 86400) * 1000)
-    code = admin("POST", "/v1/registration_tokens/new", {"uses_allowed": args.uses, "expiry_time": expiry})
-    print(f"Invite code: {code['token']}")
+    # Synapse's own codes can start with "-" or end with ".", which gets lost when people pass them on.
+    code = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))
+    admin("POST", "/v1/registration_tokens/new", {"token": code, "uses_allowed": args.uses, "expiry_time": expiry})
+    print(f"Invite code: {code}")
     print(f"Server: {server_name()}   Uses: {args.uses}   Until: {when(expiry)}")
 
 
@@ -389,7 +392,10 @@ def main():
         p = sub.add_parser(name)
         p.add_argument(flag, action="store_true")
         p.add_argument("file", type=Path)
-    args = ap.parse_args()
+    argv = sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "revoke" and argv[1] not in ("-h", "--help"):
+        argv.insert(1, "--")  # a code may start with "-"
+    args = ap.parse_args(argv)
     if SYSTEMD and os.geteuid() != 0:
         die("run it with sudo")
     os.umask(0o077)
