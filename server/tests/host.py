@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """install.sh for real, on a stand-in for the home server: a rootless container with systemd, firewalld,
-Caddy and a Podman of its own. Checks what the Talk containers can reach on that machine and beyond it.
+Caddy and a Podman of its own. Checks what the Talk containers can reach on that machine and beyond it, and
+that another container app there never notices the install or the uninstall.
 
 Needs podman. Publishes nothing, and removes its container at the end. The images come from this user's Podman.
 """
@@ -36,8 +37,40 @@ echo '<zone><short>h</short><interface name="'"$device"'"/><port protocol="tcp" 
 sed -i 's/^DefaultZone=.*/DefaultZone=novrin-public/' /etc/firewalld/firewalld.conf
 systemctl restart firewalld
 systemctl start caddy
+# Stands in for the STUN servers: says that the home's public address is the one in /run/public.
+cat >/root/stun.py <<'PY'
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 3478))
+while True:
+    ask, who = s.recvfrom(2048)
+    ip = bytes(a ^ b for a, b in zip(socket.inet_aton(open("/run/public").read().strip()), ask[4:8]))
+    s.sendto(struct.pack("!HH", 0x101, 12) + ask[4:20] + struct.pack("!HHBBH", 0x20, 8, 0, 1, 1) + ip, who)
+PY
+echo 192.0.2.200 >/run/public
+systemd-run -q --unit=stun python3 /root/stun.py
+for unit in livekit address; do
+  mkdir -p /etc/systemd/system/novrin-talk-$unit.service.d
+  printf '[Service]\nEnvironment=TALK_STUN=127.0.0.1:3478\n' >/etc/systemd/system/novrin-talk-$unit.service.d/test.conf
+done
 systemd-run -q --unit=other python3 -m http.server 9999
 """
+
+# Another container app, used without a pause: by name, its way to this machine, and its published port.
+# Like on Novrin, some rules are only in the running firewall: Podman's, a VPN interface and a ban.
+NEIGHBOUR = r"""
+set -e
+image=$(sed -n 's/^Image=//p' /server/quadlets/novrin-talk-synapse.container)
+podman network create --subnet 10.89.0.0/24 apps >/dev/null
+podman run -d --name app --network apps -p 8123:8000 --entrypoint python3 $image -m http.server 8000 >/dev/null
+podman run -d --name user --network apps --entrypoint sh $image -c 'sleep 2; get() { curl -s -o /dev/null --max-time 2 "$1"; }
+  while :; do if get http://app:8000/ && get http://10.89.0.1:9999/; then echo fine; else echo CUT; fi; sleep 0.2; done' >/dev/null
+sleep 2
+systemd-run -q --unit=published bash -c 'while :; do if curl -s -o /dev/null --max-time 2 http://192.0.2.10:8123/; then echo fine; else echo CUT; fi; sleep 0.2; done >/run/published'
+firewall-cmd -q --zone=trusted --add-interface=wg0
+firewall-cmd -q --zone=novrin-home --add-rich-rule='rule family=ipv4 source address=203.0.113.9 reject'
+sleep 4
+"""
+FIREWALL = "firewall-cmd --list-all-zones; firewall-cmd --list-all-policies"
 
 
 def podman(*args, must=True, **kw):
@@ -86,12 +119,72 @@ def main():
                     break
                 time.sleep(1)
             host(SETUP)
-            print(host(f"/root/server/install.sh --server-name {NAME} 2>&1").strip(), flush=True)
+            host(NEIGHBOUR)
+            before = host(FIREWALL)
+            print(install(), flush=True)
             probe()
+            controls()
+            print(host("/root/server/install.sh --uninstall 2>&1").strip(), flush=True)
+            check(host(FIREWALL) == before, "after the uninstall the running firewall is as it was before the install")
+            neighbour_unharmed()
+            after_a_restart()
             print("PASS")
         finally:
             if not os.environ.get("TALK_TEST_KEEP"):
                 podman("rm", "-f", "-v", "-t", "3", BOX, must=False)
+
+
+def install():
+    return host(f"/root/server/install.sh --server-name {NAME} 2>&1").strip()
+
+
+def other_service():
+    """What a Talk container gets from a service of this machine that is none of its business."""
+    return inside(f"http://{GATEWAY}:9999/", "-o", "/dev/null", "-w", "%{http_code}")
+
+
+def controls():
+    """Without the policy the same request does get through, so it is the policy that refuses it."""
+    host("firewall-cmd --policy=allow-host-ipv6 --list-rich-rules | grep 10.189.40.0/24 | while IFS= read -r rule; do "
+         "firewall-cmd -q --policy=allow-host-ipv6 --remove-rich-rule=\"$rule\"; done")
+    check(other_service() == "200", "control: without the policy a container does reach the other service")
+    install()
+    check(other_service() == "000", "installing again puts the policy back")
+
+
+def new_address():
+    started = lambda: host("for s in livekit synapse lkjwt postgres; do systemctl show -p InvocationID --value novrin-talk-$s; done").split()
+    look = lambda: host("systemctl start novrin-talk-address.service") or started()
+    check(host("systemctl is-active novrin-talk-address.timer", must=False).strip() == "active", "the address timer runs")
+    before = started()
+    check(look() == before, "the same public address: nothing is restarted")
+    host("echo 192.0.2.201 >/run/public")
+    after = look()
+    check(after[0] != before[0] and after[1:] == before[1:], "a new public address: LiveKit is restarted, and only LiveKit")
+    check(look() == after, "and only once")
+    host("until curl -s -o /dev/null http://127.0.0.1:13042/; do sleep 1; done")
+    people = """python3 -c 'import runpy; print(runpy.run_path("/usr/local/libexec/novrin-talk-address")["people_in_calls"]())'"""
+    check(host(people).strip() == "0", "LiveKit says how many people are in calls")
+
+
+def neighbour_unharmed():
+    used, published = host("podman logs user").split(), host("cat /run/published").split()
+    check(len(used) > 50 and len(published) > 50 and "CUT" not in used + published,
+          f"the other app worked all the time ({len(used)} and {len(published)} requests)", (used.count("CUT"), published.count("CUT")))
+
+
+def after_a_restart():
+    """firewalld loads the policy file when it starts. A reload stands in for that, and shows why install.sh does none."""
+    install()
+    host("firewall-cmd -q --reload; sleep 5")
+    check("CUT" in host("podman logs --tail 3 user"), "control: a reload of firewalld does cut the other app off")
+    host("podman network reload --all; sleep 5")
+    check("CUT" not in host("podman logs --tail 3 user"), "and podman network reload --all brings it back")
+    check("novrin-talk" in host("firewall-cmd --get-active-policies").split() and "10.189.40" not in
+          host("firewall-cmd --policy=allow-host-ipv6 --list-rich-rules"), "firewalld has the policy from its file")
+    check(other_service() == "000", "which refuses the other service just the same")
+    host("/root/server/install.sh --uninstall")
+    check("10.189.40" not in host(FIREWALL), "an uninstall takes the rules out of that one too")
 
 
 def probe():

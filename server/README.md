@@ -7,8 +7,13 @@ About 300 MB of memory idle. `dev/` is a separate server for tests.
 
 You need Podman 5 or later, a public DNS name that points to your router, Caddy as a system service, and
 firewalld running. The ports are opened in the zone of the network that has the default route, never in
-`public`, `novrin-public`, `drop`, `block` or `external`; `--zone` names another one. The first install
-reloads firewalld once.
+`public`, `novrin-public`, `drop`, `block` or `external`; `--zone` names another one.
+
+**Nothing here reloads firewalld, and you should not either** (`firewall-cmd --reload`): Podman adds its networks
+to the running firewall only, so after a reload every container app on the machine loses name lookups and the
+network until `sudo podman network reload --all`. fail2ban's current bans are lost too. `install.sh` adds its
+rules to the running firewall and, for the next start, to `/etc/firewalld/policies/novrin-talk.xml`. Until
+that start they show up under firewalld's own policy `allow-host-ipv6`.
 
 ```sh
 sudo server/install.sh --server-name talk.example.org --dry-run   # prints the steps, changes nothing

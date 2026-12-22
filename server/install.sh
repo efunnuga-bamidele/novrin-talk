@@ -116,6 +116,34 @@ port_open() { # PORT/PROTO [--permanent]: does the zone already let it in?
   return 1
 }
 
+# The rules about the Talk containers that are in force now in the firewalld policy $1.
+live_rules() { firewall-cmd --policy="$1" --list-rich-rules 2>/dev/null | grep -F "source address=\"$subnet\"" || true; }
+
+# Make $1 (one rule a line, '' for none) the rules in force for the Talk containers. Never by reloading firewalld:
+# a reload drops what others added only to the running firewall. Podman's entries for every container network are
+# such, so all the other apps here would lose name lookups and the network; so are fail2ban's bans. But firewalld
+# cannot take up a new policy while it runs. Until its next start loads novrin-talk.xml, the rules therefore go
+# into allow-host-ipv6, firewalld's own policy with the same reach: from anywhere to this machine.
+set_live_rules() {
+  local want=$1 policy rule rules
+  for policy in novrin-talk allow-host-ipv6; do
+    firewall-cmd --get-active-policies | awk -v p="$policy" '/^[^ ]/ { on = ($1 == p) }
+      on && /ingress-zones: ANY$/ { i = 1 } on && /egress-zones: HOST$/ { e = 1 } END { exit !(i && e) }' || continue
+    rules=$(live_rules "$policy")
+    while IFS= read -r rule; do
+      [[ -z $rule ]] || grep -qxF -- "$rule" <<<"$rules" || firewall-cmd -q --policy="$policy" --add-rich-rule="$rule" || return 1
+    done <<<"$want"
+    while IFS= read -r rule; do
+      [[ -z $rule ]] || grep -qxF -- "$rule" <<<"$want" || firewall-cmd -q --policy="$policy" --remove-rich-rule="$rule" || return 1
+    done <<<"$rules"
+    [[ $(live_rules "$policy" | sort) == "$(sort <<<"$want")" ]] || return 1
+    [[ -n $want ]] || continue
+    return 0
+  done
+  [[ -z $want ]]
+}
+policy_subnet() { sed -n 's/.*<source address="\([^"]*\)".*/\1/p' "$1" | head -n 1; }
+
 if ((uninstall)); then
   say "Remove Novrin Talk${installed:+ ($installed)}"
   if ((delete && !dry)); then
@@ -127,6 +155,8 @@ if ((uninstall)); then
   if ((dry)); then echo "    would remove: $SITE and reload Caddy"; elif [[ -f $SITE ]]; then activate_site ''; fi
   say "Services: ${SERVICES[*]}"
   for s in "${SERVICES[@]}"; do run systemctl stop "$s.service" || true; done
+  # It would otherwise count as started for ever, and the next install would find no network.
+  run systemctl stop novrin-talk-network.service || true
   for s in "${SERVICES[@]}"; do run rm -f "$UNITS/$s.container"; done
   run rm -f "$UNITS/novrin-talk.network" "$BACKUP_DROPIN" "$ADMIN"
   run systemctl daemon-reload
@@ -137,8 +167,10 @@ if ((uninstall)); then
   fi
   if [[ -f $POLICY ]]; then
     say "Firewall: take the containers' policy out"
+    subnet=$(policy_subnet "$POLICY")
     run rm -f "$POLICY"
-    run firewall-cmd -q --reload || true
+    if ((dry)); then echo "    would take its rules out of the running firewall, without a reload"
+    elif ! set_live_rules ''; then echo "    some rules about $subnet stay until this machine restarts; they affect nothing else" >&2; fi
   fi
   if [[ -f $CONF/firewall-ports ]]; then
     say "Firewall: close the ports this script opened"
@@ -156,7 +188,7 @@ if ((uninstall)); then
 fi
 
 say "Check"
-for tool in podman caddy python3 openssl systemctl firewall-cmd ip; do
+for tool in podman caddy python3 openssl systemctl firewall-cmd firewall-offline-cmd ip; do
   command -v "$tool" >/dev/null || die "$tool is missing"
 done
 [[ -z $installed || $installed == "$name" ]] ||
@@ -198,17 +230,20 @@ else
   ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$(dirname "$LOG")" "$ADMIN"
 fi
 
-# Before the containers start. A new policy only takes effect with a reload; that is skipped when nothing changed.
-say "Firewall: keep the containers away from this machine's other services"
-if cmp -s "$work/check/novrin-talk-policy.xml" "$POLICY"; then echo "    the policy is already there"
-elif ((dry)); then echo "    would write: $POLICY and reload firewalld"
+# Before the containers start. The file is for firewalld's next start; the running firewall gets the same rules now.
+say "Firewall: keep the containers away from this machine's other services (no reload, other apps are not touched)"
+if ((dry)); then echo "    would write: $POLICY and add its rules to the running firewall"
 else
+  subnet=$(policy_subnet "$work/check/novrin-talk-policy.xml")
+  [[ ! -f $POLICY ]] || cp -p "$POLICY" "$work/old-policy.xml"
+  before=$(live_rules novrin-talk; live_rules allow-host-ipv6)
   install -D -m 0644 "$work/check/novrin-talk-policy.xml" "$POLICY"
   ! command -v restorecon >/dev/null || restorecon "$POLICY"
-  if ! firewall-cmd -q --check-config || ! firewall-cmd -q --reload; then
-    rm -f "$POLICY"
-    firewall-cmd -q --reload || true
-    die "firewalld did not accept the policy for the containers, so it was taken out and nothing was started"
+  if ! firewall-cmd -q --check-config || ! rules=$(firewall-offline-cmd --policy=novrin-talk --list-rich-rules) ||
+    [[ -z $rules ]] || ! set_live_rules "$rules"; then
+    if [[ -f $work/old-policy.xml ]]; then cp -p "$work/old-policy.xml" "$POLICY"; else rm -f "$POLICY"; fi
+    set_live_rules "$before" || true
+    die "firewalld did not accept the policy for the containers, so the firewall is as it was and nothing was started"
   fi
 fi
 

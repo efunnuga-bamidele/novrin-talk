@@ -104,7 +104,12 @@ class Install(unittest.TestCase):
             self.stub(tool, "")
         self.stub("systemctl", '[ "$1" = show ] && exit 0; [ "$1" = cat ] && exit 1; [ "$2 $3" = "-q fail2ban.service" ] && exit 1')
         self.stub("ip", 'echo "default via 192.0.2.9 dev vpn0 metric 700"; echo "default via 192.0.2.1 dev wlan0 proto dhcp metric 600"')
+        self.live = Path(tmp.name) / "live"  # the rules in the running firewall, a file for each policy
+        self.live.mkdir()
+        (self.live / "allow-host-ipv6").write_text(self.OTHER)
+        self.policies = "allow-host-ipv6"
         self.firewall()
+        self.stub("firewall-offline-cmd", f"echo '{self.RULES[0]}'; echo '{self.RULES[1]}'")
         # install(1) without the owner, which needs root; talk-admin is not run for real.
         self.stub("install", 'n=; for a; do shift; case $n in 1) n=; continue;; esac; case $a in -o|-g) n=1; continue;; esac; '
                   'set -- "$@" "$a"; done; /usr/bin/install "$@"; for last; do :; done; '
@@ -125,6 +130,10 @@ class Install(unittest.TestCase):
             *--zone=home*--list-ports) ;;
             *--zone=novrin-home*--list-ports) echo "{ports}";;
             *--list-ports) echo "wrong zone" >&2; exit 1;;
+            *--get-active-policies) for p in {self.policies}; do printf '%s\\n  ingress-zones: ANY\\n  egress-zones: HOST\\n' $p; done;;
+            --policy=*--list-rich-rules) p=${{1#--policy=}}; cat "{self.live}/$p" 2>/dev/null;;
+            *--add-rich-rule=*) p=${{2#--policy=}}; echo "${{3#--add-rich-rule=}}" >>"{self.live}/$p";;
+            *--remove-rich-rule=*) f="{self.live}/${{2#--policy=}}"; grep -vxF "${{3#--remove-rich-rule=}}" "$f" >"$f.new"; mv "$f.new" "$f";;
             esac""")
 
     def install(self, *args):
@@ -134,6 +143,8 @@ class Install(unittest.TestCase):
     def tree(self):
         return {p.relative_to(self.root).as_posix(): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
 
+    OTHER = 'rule family="ipv6" icmp-type name="redirect" accept\n'
+    RULES = [f'rule priority="{n}" family="ipv4" source address="10.189.40.0/24" {what}' for n, what in ((-10, "accept"), (10, "reject"))]
     SITE = "etc/caddy/Caddyfile.d/novrin-talk.caddyfile"
 
     def test_name_is_required(self):
@@ -154,7 +165,8 @@ class Install(unittest.TestCase):
         self.assertEqual(first["etc/novrin-talk/firewall-ports"], b"novrin-home 8443/tcp\n")  # the others were open
         self.assertIn("etc/firewalld/policies/novrin-talk.xml", first)
         calls = self.calls.read_text()
-        self.assertLess(calls.index("firewall-cmd -q --reload"), calls.index("systemctl restart novrin-talk"))
+        self.assertLess(calls.index("--add-rich-rule="), calls.index("systemctl restart novrin-talk"))
+        self.assertEqual((self.live / "allow-host-ipv6").read_text(), self.OTHER + "\n".join(self.RULES) + "\n")
         for name, data in first.items():
             if "/secrets/" in name:
                 self.assertNotIn(data.decode().split('"')[-2] if '"' in data.decode() else data.decode(), done.stdout + done.stderr)
@@ -164,13 +176,33 @@ class Install(unittest.TestCase):
         other = self.install("--server-name", "other.example.org")
         self.assertNotEqual(other.returncode, 0)
         self.assertIn("cannot be changed", other.stderr)
-        self.assertEqual(self.calls.read_text().count("firewall-cmd -q --reload"), 1)  # not again when nothing changed
+        self.assertEqual(self.calls.read_text().count("--add-rich-rule="), 2)  # not again when nothing changed
         self.assertEqual(self.install("--uninstall").returncode, 0)
+        self.assertEqual((self.live / "allow-host-ipv6").read_text(), self.OTHER)
+        self.assertNotRegex(self.calls.read_text(), r"firewall-cmd .*reload")  # it would cut off every other container app
+        self.assertIn("systemctl stop novrin-talk-network.service", self.calls.read_text())
         left = self.tree()
         self.assertNotIn("etc/firewalld/policies/novrin-talk.xml", left)
         self.assertNotIn(self.SITE, left)
         self.assertIn("var/lib/novrin-talk/secrets/synapse.yaml", left)
         self.assertFalse([n for n in left if "containers/systemd" in n])
+
+    def test_policy_loaded_at_boot_is_changed_in_place(self):
+        self.policies = "novrin-talk allow-host-ipv6"
+        self.firewall()
+        (self.live / "novrin-talk").write_text(self.RULES[0] + "\n" + self.RULES[1].replace("reject", "drop") + "\n")
+        done = self.install("--server-name", NAME)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.live / "novrin-talk").read_text().splitlines(), self.RULES)
+        self.assertEqual((self.live / "allow-host-ipv6").read_text(), self.OTHER)
+
+    def test_no_place_for_the_live_rules(self):
+        self.policies = ""
+        self.firewall()
+        done = self.install("--server-name", NAME)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("nothing was started", done.stderr)
+        self.assertNotIn("systemctl restart novrin-talk", self.calls.read_text())
 
     def test_ports_already_open_are_left_alone(self):
         self.firewall(ports="1025-65535/tcp 1025-65535/udp")  # Novrin's home zone
