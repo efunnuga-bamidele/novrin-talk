@@ -24,10 +24,7 @@ class _HostState extends State<_Host> {
     list: ListView(
       children: [
         const Text('LIST'),
-        TextButton(
-          onPressed: openChat,
-          child: const Text('Open chat'),
-        ),
+        TextButton(onPressed: openChat, child: const Text('Open chat')),
         for (var i = 0; i < 60; i++) Text('Row $i'),
       ],
     ),

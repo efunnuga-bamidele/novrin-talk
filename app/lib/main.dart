@@ -1,8 +1,10 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/settings.dart';
+import 'ui/debug/look_gallery.dart';
 import 'ui/theme/talk_theme.dart';
 
 Future<void> main() async {
@@ -38,7 +40,26 @@ class TalkApp extends ConsumerWidget {
           child: child!,
         );
       },
-      home: const Scaffold(body: Center(child: Text('Novrin Talk'))),
+      // Sample screens for judging the look, as in `flutter run --route=/look`.
+      // kDebugMode is constant, so release builds drop the whole gallery.
+      routes: {if (kDebugMode) '/look': (_) => const LookGallery()},
+      home: Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Novrin Talk'),
+              if (kDebugMode)
+                Builder(
+                  builder: (context) => TextButton(
+                    onPressed: () => Navigator.pushNamed(context, '/look'),
+                    child: const Text('See the look'),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
