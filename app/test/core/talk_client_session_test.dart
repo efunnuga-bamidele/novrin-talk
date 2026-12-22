@@ -228,4 +228,20 @@ void main() {
     answers.clear();
     await client.connect('example.org');
   });
+
+  test('a session without its keys is reported and kept', () async {
+    await storeSession(olmAccount: null);
+    Future<Map<String, Object?>?> stored() =>
+        inStore((_, database) => database.getClient('talk'));
+    final before = await stored();
+    expect(before, containsPair('token', 'token'));
+
+    final client = await open();
+    await expectLater(client.restore(), throwsA(isA<SessionUnreadable>()));
+    // The SDK would make new keys, and publish them under the old device.
+    expect(FakeVodozemac.instance.calls, isEmpty);
+    expect(requests, isEmpty);
+    await client.dispose();
+    expect(await stored(), before);
+  });
 }

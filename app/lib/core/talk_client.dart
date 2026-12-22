@@ -332,6 +332,11 @@ class TalkClient {
 
   Future<void> _restore() async {
     try {
+      final stored = await _raw.database.getClient(_raw.clientName);
+      if (stored?['token'] != null && stored?['olm_account'] == null) {
+        // The SDK would make new keys and overwrite those of this device.
+        throw const SessionUnreadable();
+      }
       await _raw.init(
         waitForFirstSync: false,
         onInitStateChanged: _requireEncryption,
