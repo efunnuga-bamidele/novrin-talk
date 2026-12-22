@@ -87,7 +87,8 @@ jobs:
       - name: caddy validate
         run: |
           server/render.py --server-name talk.example.org --secrets "$RUNNER_TEMP/secrets" \
-            --out "$RUNNER_TEMP/out" --set CONF=/conf --set LOG=/tmp/login.log
+            --out "$RUNNER_TEMP/out" --set CONF=/conf --set LOG=/tmp/login.log \
+            --set UID=1000 --set GID=1000 --set DB_UID=1001 --set DB_GID=1001
           mkdir "$RUNNER_TEMP/conf"
           openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=invalid \
             -keyout "$RUNNER_TEMP/conf/refuse.key" -out "$RUNNER_TEMP/conf/refuse.crt"
