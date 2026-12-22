@@ -275,9 +275,10 @@ void main() {
     // Not the server this session came from, though it has the same accounts.
     await expectLater(client.connect(testServer), throwsA(isA<OtherServer>()));
     expect(client.raw.homeserver, homeserver);
+    final address = proxy.url;
     await proxy.stop();
     await expectLater(
-      client.connect(proxy.url),
+      client.connect(address),
       throwsA(isA<ServerUnreachable>()),
     );
     expect(client.raw.homeserver, homeserver);
