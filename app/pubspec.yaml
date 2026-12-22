@@ -9,12 +9,27 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_secure_storage: ^11.2.0
+  flutter_vodozemac: ^0.10.0
+  http: ^1.7.0
   material_ui: ^1.1.0
+  matrix: ^21.0.0
+  path_provider: ^2.1.7
+  sqflite_common_ffi: ^2.4.8
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+  integration_test:
+    sdk: flutter
 
 flutter:
   uses-material-design: true
+
+# The sqlite3 package bundles this SQLite build in the app on every platform.
+# lib/core/store.dart refuses to open a database with anything but SQLCipher.
+hooks:
+  user_defines:
+    sqlite3:
+      source: sqlcipher
