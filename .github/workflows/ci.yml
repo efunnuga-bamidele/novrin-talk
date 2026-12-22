@@ -81,7 +81,7 @@ jobs:
         run: shellcheck server/install.sh
 
       - name: Quick tests
-        run: python3 -m unittest server/tests/test_render.py
+        run: python3 -m unittest server/tests/test_render.py server/tests/test_address.py
 
       # The site as it is installed, with its real certificate settings (e2e.py uses a local CA).
       - name: caddy validate
