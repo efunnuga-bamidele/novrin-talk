@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -8,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'redacted_database.dart';
+import 'store_lock.dart';
 
 /// Why the store could not be opened, with a [message] for the user. The store
 /// and its key are always left as they were.
@@ -62,6 +64,15 @@ class SessionUnreadable extends TalkStoreError {
       );
 }
 
+/// Another running copy of the app has the store open.
+class StoreInUse extends TalkStoreError {
+  const StoreInUse()
+    : super(
+        'Novrin Talk is already running. Use the window that is open, or '
+        'close it and try again.',
+      );
+}
+
 const _keyLength = 32;
 
 /// Where the 32-byte key of the encrypted store comes from.
@@ -76,8 +87,12 @@ class SecureStorageKeyProvider implements StoreKeyProvider {
   static const _name = 'talk_store_key';
 
   /// By default the plugin deletes everything it holds when it can't read one
-  /// value; the store would be lost with it.
-  static const androidOptions = AndroidOptions(resetOnError: false);
+  /// value; the store would be lost with it. Its migration rewrites the key in
+  /// place, and is tried after such an error too.
+  static const androidOptions = AndroidOptions(
+    resetOnError: false,
+    migrateOnAlgorithmChange: false,
+  );
 
   static const _storage = FlutterSecureStorage(
     aOptions: androidOptions,
@@ -137,11 +152,22 @@ void requireSqlCipher(List<Map<String, Object?>> rows) {
   if (version is! String || version.isEmpty) throw const StoreNotEncrypted();
 }
 
+/// The stores that are open or being opened, by path.
+final _stores = <String, Future<Database>>{};
+
+/// Completes when a store that is being closed can be opened again.
+final _closing = <String, Future<void>>{};
+
 /// Opens the encrypted database `<clientName>.db`, creating it on first use,
 /// in the app's own data directory unless [directory] is given.
 ///
-/// Throws a [TalkStoreError], or a [DatabaseException] such as for a full
-/// disk. The errors of the returned database carry a result code only.
+/// While it is open, further calls return the same database, and any other
+/// process gets [StoreInUse]: two of them would each create a key, and would
+/// overwrite each other's encryption state.
+///
+/// Throws a [TalkStoreError], or a [DatabaseException] or
+/// [FileSystemException] such as for a full disk. The errors of the returned
+/// database carry a result code only.
 Future<Database> openTalkStore(
   String clientName,
   StoreKeyProvider keys, {
@@ -150,6 +176,56 @@ Future<Database> openTalkStore(
 }) async {
   directory ??= await getApplicationSupportDirectory();
   final path = '${directory.path}/$clientName.db';
+  while (_closing.containsKey(path)) {
+    await _closing[path];
+  }
+  if (_stores[path] case final store?) return store;
+
+  final store = _openLocked(path, keys, factory ?? databaseFactoryFfi);
+  _stores[path] = store;
+  try {
+    return await store;
+  } catch (_) {
+    if (identical(_stores[path], store)) _stores.remove(path);
+    rethrow;
+  }
+}
+
+/// Holds the lock from before the key is looked up until the store is closed.
+Future<Database> _openLocked(
+  String path,
+  StoreKeyProvider keys,
+  DatabaseFactory factory,
+) async {
+  await File(path).parent.create(recursive: true);
+  final lock = StoreLock.tryAcquire('$path.lock');
+  if (lock == null) throw const StoreInUse();
+  try {
+    return await _open(path, keys, factory, (close) async {
+      final closed = Completer<void>();
+      _closing[path] = closed.future;
+      _stores.remove(path);
+      try {
+        await close();
+        // Not after an error: the database may still be open.
+        lock.release();
+      } finally {
+        _closing.remove(path);
+        closed.complete();
+      }
+    });
+  } catch (_) {
+    lock.release();
+    rethrow;
+  }
+}
+
+Future<Database> _open(
+  String path,
+  StoreKeyProvider keys,
+  DatabaseFactory factory,
+  Future<void> Function(Future<void> Function() close) onClose,
+) async {
   // A new key could never open a store that is already there.
   final key = await keys.key(createIfMissing: !File(path).existsSync());
   if (key.length != _keyLength) throw const StoreKeyWrong();
@@ -157,9 +233,10 @@ Future<Database> openTalkStore(
 
   // No onConfigure or onOpen: sqflite prints the errors of those, SQL included.
   final database = await openRedacted(
-    factory ?? databaseFactoryFfi,
+    factory,
     path,
     OpenDatabaseOptions(singleInstance: false),
+    onClose: onClose,
   );
   try {
     requireSqlCipher(await database.rawQuery('PRAGMA cipher_version'));

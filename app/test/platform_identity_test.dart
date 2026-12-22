@@ -32,6 +32,12 @@ void main() {
     );
   });
 
+  test('a second launch on Linux shows the window that is open', () {
+    final runner = read('linux/runner/my_application.cc');
+    expect(runner, isNot(contains('"flags"')));
+    expect(runner, contains('gtk_window_present(GTK_WINDOW(windows->data))'));
+  });
+
   test('macOS uses the Novrin Talk id and name', () {
     expect(
       read('macos/Runner/Configs/AppInfo.xcconfig'),

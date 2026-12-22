@@ -113,5 +113,10 @@ TalkAuthError mapAuthError(MatrixException e) => switch (e.errcode) {
   'M_INVALID_USERNAME' => const UsernameInvalid(),
   'M_FORBIDDEN' => const WrongPassword(),
   'M_LIMIT_EXCEEDED' => const TooManyAttempts(),
-  final code => AuthRefused(code),
+  final code => AuthRefused(
+    code.length <= 64 && _errorCode.hasMatch(code) ? code : 'M_UNKNOWN',
+  ),
 };
+
+/// The server can send any text as a code, and [AuthRefused] shows it.
+final _errorCode = RegExp(r'^M_[A-Z_]+$');
