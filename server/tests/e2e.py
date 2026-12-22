@@ -3,6 +3,7 @@
 
 Needs podman, openssl and curl. Everything is named novrin-talk-test-* on 127.0.0.1 and removed at the end.
 """
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.parse
@@ -301,6 +303,58 @@ def isolation():
             check(status in (400, 404) and "server_version" not in body and "nonce" not in body, f"{port} {path} is {status}", (status, body))
 
 
+# What a taken-over Synapse could do during a restore: put a link where root is about to write.
+ATTACK = """
+import os
+print("ready", flush=True)
+while True:
+    try:
+        os.rename("/data/.restore", "/data/.taken")
+        os.symlink("%s", "/data/.restore")
+    except OSError:
+        pass
+"""
+
+
+def restore_over(stack, base, archive, password):
+    """restore --overwrite: safe from Synapse, can be undone, and undoes itself when it fails."""
+    accounts = lambda: [login(user, password)[0] for user in ("ann", "carl")]
+    code = re.search(r"Invite code: (\S+)", stack.admin("invite").stdout).group(1)
+    check(register("carl", password, code)[0] == 200, "an account made after the backup")
+    victim = base / "victim"
+    victim.mkdir()
+    run("podman", "exec", "-d", f"{P}-synapse", "python", "-c", ATTACK % victim)
+    done = stack.admin("restore", "--overwrite", archive)
+    check(not list(victim.iterdir()), "Synapse cannot make a restore write outside its folder", list(victim.iterdir()))
+    safety = re.search(r"Safety copy.*: (\S+)", done.stdout).group(1)
+    stack.fresh_limits()
+    check(accounts() == [200, 403], "restore --overwrite replaces the accounts")
+    stack.admin("restore", "--overwrite", safety)
+    stack.fresh_limits()
+    check(accounts() == [200, 200], "the safety copy brings them back")
+
+    # A dump that is cut off, and one that this Synapse refuses because a newer one wrote it.
+    damaged, newer = base / "damaged.tar", base / "newer.tar"
+    version = lambda n: run("podman", "exec", f"{P}-postgres", "psql", "-U", "synapse", "-qc", f"UPDATE schema_compat_version SET compat_version = {n}")
+    old = run("podman", "exec", f"{P}-postgres", "psql", "-U", "synapse", "-qAtc", "SELECT compat_version FROM schema_compat_version").stdout.strip()
+    version(9999)
+    stack.admin("backup", newer)
+    version(old)
+    with tarfile.open(archive) as source, tarfile.open(damaged, "w") as target:
+        for item in source:
+            data = source.extractfile(item).read() if item.isfile() else b""
+            if item.name == "db.dump":
+                item.size //= 2
+            target.addfile(item, io.BytesIO(data[:item.size]))
+    for file, why in ((damaged, "pg_restore"), (newer, "newer version")):
+        done = stack.admin("restore", "--overwrite", file, ok=False)
+        check(done.returncode and why in done.stderr and "runs as before" in done.stderr, f"{file.name} is refused", done.stderr)
+        stack.fresh_limits()
+        check(accounts() == [200, 200], "and the server still has its own accounts")
+    left = run("podman", "unshare", "ls", "-A", stack.state).stdout.split()
+    check(not [n for n in left if n.startswith(".restore")], "nothing is left behind", left)
+
+
 def main():
     base = Path(tempfile.mkdtemp(prefix=f"{P}-", dir=os.environ.get("TALK_TEST_DIR")))
     stacks = [Stack(base / "one"), Stack(base / "two")] if not (base / "one").mkdir() and not (base / "two").mkdir() else []
@@ -385,6 +439,7 @@ def main():
         check(status == 200, "after restore, the same user logs in", body)
         check(download(json.loads(body)["access_token"]) == (200, JPEG.decode("latin-1")), "after restore, the media bytes match")
         check("used" in two.admin("invites").stdout, "after restore, talk-admin still works")
+        restore_over(two, base, archive, password)
         print("PASS")
     finally:
         if os.environ.get("TALK_TEST_KEEP"):

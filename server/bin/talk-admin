@@ -7,7 +7,8 @@
   talk-admin create-admin USER [--generate]
   talk-admin reset-password USER [--generate] [--keep-devices]
   talk-admin backup [--replace] FILE        accounts, messages, media and keys in one 0600 file
-  talk-admin restore [--overwrite] FILE     into this server, which must have the same name
+  talk-admin restore [--overwrite] FILE     into this server, which must have the same name; --overwrite
+                                            first keeps what is here in /var/lib/novrin-talk/before-restore
 
 Passwords are asked for, or made and shown once with --generate; never given on the command line.
 """
@@ -21,9 +22,11 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -183,15 +186,31 @@ def sql(database, text):
 def service(action, *names):
     for name in names:
         if SYSTEMD:
+            if action == "start":  # after a few failed starts systemd would refuse this one
+                subprocess.run(["systemctl", "reset-failed", f"{PREFIX}-{name}.service"], stderr=subprocess.DEVNULL)
             subprocess.run(["systemctl", action, f"{PREFIX}-{name}.service"], check=True)
         else:
             podman(action, f"{PREFIX}-{name}", stdout=subprocess.DEVNULL)
 
 
-def cmd_backup(args):
-    target = args.file.absolute()
-    if target.exists() and not args.replace:
-        die(f"{target} exists; add --replace to write over it")
+def synapse_up():
+    """Start Synapse. Does it answer?"""
+    try:
+        service("start", "synapse")
+        for _ in range(120):
+            try:
+                with urllib.request.urlopen(BASE + "/health", timeout=5):
+                    return True
+            except OSError:
+                time.sleep(1)
+            if podman("inspect", "-f", "{{.State.Running}}", f"{PREFIX}-synapse", stdout=subprocess.PIPE).stdout.strip() != b"true":
+                return False
+    except subprocess.CalledProcessError:
+        pass
+    return False
+
+
+def write_archive(target):
     partial = target.with_name(f".{target.name}.partial")
     dump = target.with_name(f".{target.name}.db")
     for leftover in (partial, dump):
@@ -217,56 +236,126 @@ def cmd_backup(args):
     finally:
         partial.unlink(missing_ok=True)
         dump.unlink(missing_ok=True)
+
+
+def cmd_backup(args):
+    target = args.file.absolute()
+    if target.exists() and not args.replace:
+        die(f"{target} exists; add --replace to write over it")
+    write_archive(target)
     print(f"{target}: keep it safe. It holds this server's keys, and whoever has it can become this server.")
 
 
-def cmd_restore(args):
-    # Inside Synapse's folder, so that the media files get its SELinux label.
-    work = STATE / "synapse/.restore"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(mode=0o700)
+def rename_database(old, new):
+    sql("postgres", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{old}'")
+    sql("postgres", f"ALTER DATABASE {old} RENAME TO {new}")
+
+
+def swap(work, undo):
+    """Put the restored database, keys and media in place. UNDO gets the way back, step by step."""
+    def move(source, target):
+        source.rename(target)
+        undo.append(lambda: target.rename(source))
+
+    def database(old, new):
+        rename_database(old, new)
+        undo.append(lambda: rename_database(new, old))
+
+    old = work / "old"
+    old.mkdir()
+    owner = (SECRETS / "synapse.yaml").stat()
+    (work / "media_store").mkdir(exist_ok=True)
     try:
-        with tarfile.open(args.file, mode="r:") as tar:
-            first = tar.next()
-            manifest = json.load(tar.extractfile(first)) if first and first.name == "manifest.json" else {}
-            if manifest.get("format") != 1:
-                die("this is not a Talk backup")
-            if manifest["server_name"] != server_name():
-                die(f"the backup is of {manifest['server_name']}, this server is {server_name()}")
-            # Accounts other than the one install.sh makes.
-            people = sql("synapse", f"SELECT count(*) FROM users WHERE name <> '@{SERVICE_USER}:{server_name()}'")
-            if people != "0" and not args.overwrite:
-                die(f"this server already has {people} account(s). --overwrite replaces them, their messages and media")
-            tar.extractall(work, filter="data")
-        for name in ("db.dump", *(f"secrets/{n}" for n in SECRET_FILES)):
-            if not (work / name).is_file():
-                die(f"the backup is damaged: {name} is missing")
-        # Into a new database first, so a damaged dump changes nothing.
-        sql("postgres", "DROP DATABASE IF EXISTS synapse_restore")
-        sql("postgres", "CREATE DATABASE synapse_restore ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
-        with open(work / "db.dump", "rb") as f:
-            postgres("pg_restore", "-U", "synapse", "-d", "synapse_restore", "--no-owner", "--single-transaction", stdin=f)
-        service("stop", "lkjwt", "synapse", "livekit")
+        label = os.getxattr(STATE / "synapse", "security.selinux")
+    except OSError:
+        label = None  # no SELinux
+    for path in (work / "media_store", *(work / "media_store").rglob("*")):
+        os.chown(path, owner.st_uid, owner.st_gid, follow_symlinks=False)
+        if label:  # Podman looks at the folder only, and trusts that what is in it has the same label
+            os.setxattr(path, "security.selinux", label, follow_symlinks=False)
+    database("synapse", "synapse_before")
+    database("synapse_restore", "synapse")
+    for name in SECRET_FILES:  # postgres.env stays this machine's own
+        new = work / "secrets" / name
+        new.chmod(0o600)
+        if name != "admin_token":
+            os.chown(new, owner.st_uid, owner.st_gid)
+        move(SECRETS / name, old / name)
+        move(new, SECRETS / name)
+    media = STATE / "synapse/media_store"
+    if os.path.lexists(media):
+        move(media, old / "media_store")
+    move(work / "media_store", media)
+
+
+def cmd_restore(args):
+    with tarfile.open(args.file, mode="r:") as tar:
+        first = tar.next()
+        manifest = json.load(tar.extractfile(first)) if first and first.name == "manifest.json" else {}
+        if manifest.get("format") != 1:
+            die("this is not a Talk backup")
+        if manifest["server_name"] != server_name():
+            die(f"the backup is of {manifest['server_name']}, this server is {server_name()}")
+        # Accounts other than the one install.sh makes.
+        people = sql("synapse", f"SELECT count(*) FROM users WHERE name <> '@{SERVICE_USER}:{server_name()}'")
+        if people != "0" and not args.overwrite:
+            die(f"this server already has {people} account(s). --overwrite replaces them, their messages and media")
+
+        # From here on everything ends below, with Synapse running on the new data or on the old.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: sys.exit("talk-admin: interrupted"))
+        failed, undo, safety = None, [], None
+        # Never in a folder that Synapse's user can write to: it could put links in root's way.
+        work = Path(tempfile.mkdtemp(prefix=".restore-", dir=STATE))
         try:
-            sql("postgres", "DROP DATABASE synapse WITH (FORCE)")
-            sql("postgres", "ALTER DATABASE synapse_restore RENAME TO synapse")
-            # Written into the existing files' owner and mode; postgres.env stays this machine's own.
-            owner = (SECRETS / "synapse.yaml").stat()
-            for name in SECRET_FILES:
-                private_file(SECRETS / name, (work / "secrets" / name).read_bytes())
-                if name != "admin_token":
-                    os.chown(SECRETS / name, owner.st_uid, owner.st_gid)
-            media = STATE / "synapse/media_store"
-            shutil.rmtree(media, ignore_errors=True)
-            (work / "media_store").mkdir(exist_ok=True)
-            for path in (work / "media_store", *(work / "media_store").rglob("*")):
-                os.chown(path, owner.st_uid, owner.st_gid)
-            (work / "media_store").rename(media)
-        finally:
-            service("start", "synapse", "livekit", "lkjwt")
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+            service("stop", "lkjwt", "synapse", "livekit")
+            if args.overwrite:
+                (STATE / "before-restore").mkdir(mode=0o700, exist_ok=True)
+                copy = STATE / "before-restore" / time.strftime("talk-%Y%m%d-%H%M%S.tar")
+                write_archive(copy)
+                safety = copy
+                print(f"Safety copy of this server as it was: {safety}", flush=True)
+            tar.extractall(work, filter="data")
+            for name in ("db.dump", *(f"secrets/{n}" for n in SECRET_FILES)):
+                if (work / name).is_symlink() or not (work / name).is_file():
+                    die(f"the backup is damaged: {name} is missing")
+            sql("postgres", "DROP DATABASE IF EXISTS synapse_restore")
+            sql("postgres", "DROP DATABASE IF EXISTS synapse_before")
+            sql("postgres", "CREATE DATABASE synapse_restore ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")
+            with open(work / "db.dump", "rb") as f:
+                postgres("pg_restore", "-U", "synapse", "-d", "synapse_restore", "--no-owner", "--single-transaction", stdin=f)
+            swap(work, undo)
+            if not synapse_up():
+                die("Synapse does not start with this backup. Is it from a newer version?")
+        except BaseException as error:  # Ctrl-C too
+            failed = error
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if failed and undo:
+                service("stop", "synapse")
+                while undo:
+                    undo[-1]()
+                    undo.pop()
+        except (OSError, subprocess.CalledProcessError) as error:
+            die(f"{failed}\nPutting the old data back failed too: {error}\nNothing was deleted. The rest of the old data is in "
+                f"{work} and the database synapse_before" + (f", and all of it in {safety}" if safety else ""))
+        up = synapse_up()
+        for name in ("livekit", "lkjwt"):
+            try:
+                service("start", name)
+            except subprocess.CalledProcessError as error:
+                print(f"talk-admin: {error}", file=sys.stderr)
+        for name in ("synapse_restore", "synapse_before"):
+            sql("postgres", f"DROP DATABASE IF EXISTS {name}")
+        shutil.rmtree(work)
+    if failed:
+        die(f"{failed}\nNothing was restored. This server has its old data" +
+            (" and runs as before." if up else ", but Synapse does not start: journalctl -u novrin-talk-synapse -n 50"))
     print("Restored. Everyone can sign in as before.")
+    if safety:
+        print(f"To undo it: sudo talk-admin restore --overwrite {safety}\nDelete that file when you no longer need it: "
+              "it has the old messages and keys.")
 
 
 def main():
