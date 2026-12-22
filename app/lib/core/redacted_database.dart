@@ -7,12 +7,17 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 ///
 /// The sqflite extensions that cast to its own classes, such as `getVersion`,
 /// do not work on the returned database.
+///
+/// [onClose] is called once, when the database is to be closed, and has to
+/// call the function it is given to do so.
 Future<Database> openRedacted(
   DatabaseFactory factory,
   String path,
-  OpenDatabaseOptions options,
-) async => _Database(
+  OpenDatabaseOptions options, {
+  required Future<void> Function(Future<void> Function() close) onClose,
+}) async => _Database(
   await _redacting(() => factory.openDatabase(path, options: options)),
+  onClose,
 );
 
 class _RedactedException extends DatabaseException {
@@ -187,7 +192,10 @@ class _Transaction extends _Executor<Transaction> implements Transaction {
 }
 
 class _Database extends _Executor<Database> implements Database {
-  _Database(super.inner);
+  _Database(super.inner, this._onClose);
+
+  final Future<void> Function(Future<void> Function() close) _onClose;
+  late final _closed = _redacting(() => _onClose(_inner.close));
 
   @override
   Database get database => this;
@@ -199,7 +207,7 @@ class _Database extends _Executor<Database> implements Database {
   bool get isOpen => _inner.isOpen;
 
   @override
-  Future<void> close() => _redacting(_inner.close);
+  Future<void> close() => _closed;
 
   @override
   Future<T> transaction<T>(
