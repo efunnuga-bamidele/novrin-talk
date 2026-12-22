@@ -270,10 +270,14 @@ void main() {
       timeout: const Duration(seconds: 40),
     );
 
-    await client.connect(testServer);
+    await client.connect(proxy.url);
     expect(client.raw.homeserver, homeserver);
+    // Not the server this session came from, though it has the same accounts.
+    await expectLater(client.connect(testServer), throwsA(isA<OtherServer>()));
+    expect(client.raw.homeserver, homeserver);
+    await proxy.stop();
     await expectLater(
-      client.connect('http://127.0.0.1:1'),
+      client.connect(proxy.url),
       throwsA(isA<ServerUnreachable>()),
     );
     expect(client.raw.homeserver, homeserver);
@@ -695,6 +699,8 @@ void main() {
   test('secrets are not readable on disk, in errors or in logs', () async {
     final printed = <String>[];
     final secrets = <String>[testPassword];
+    // Of the sign-ups. The server ties the invite code to them.
+    final sessions = <String>{};
     await runZoned(
       () async {
         final proxy = await startProxy();
@@ -702,6 +708,7 @@ void main() {
           if (!request.url.path.endsWith('/register')) return;
           final json = jsonDecode(answer) as Map<String, Object?>;
           if (json['access_token'] case final String token) secrets.add(token);
+          if (json['session'] case final String id) sessions.add(id);
         };
         final code = await newInviteCode();
         secrets.add(code);
@@ -742,7 +749,8 @@ void main() {
     expect(onDisk, isNotEmpty);
     // The failed key upload was logged, so this did look at the SDK's log.
     expect(printed.join('\n'), contains('initialization failed'));
-    for (final secret in secrets) {
+    expect(sessions, isNotEmpty);
+    for (final secret in [...secrets, ...sessions]) {
       expect([...onDisk, ...printed].any((t) => t.contains(secret)), isFalse);
     }
   });

@@ -106,7 +106,76 @@ class SteppedKeystore implements StoreKeyProvider {
     await _access();
     return stored = key;
   }
+
+  @override
+  Future<void> delete() async {
+    await _access();
+    stored = null;
+  }
 }
+
+/// A keystore in memory. Unlike the real one it can fail at will.
+class MemoryKeystore implements StoreKeyProvider {
+  Uint8List? stored;
+  var created = 0;
+  var works = true;
+  var deletes = true;
+
+  @override
+  Future<Uint8List> key({bool createIfMissing = true}) async {
+    if (!works) throw const KeystoreUnavailable();
+    if (stored == null && !createIfMissing) throw const StoreKeyMissing();
+    return stored ??= Uint8List(32)..fillRange(0, 32, ++created);
+  }
+
+  @override
+  Future<void> delete() async {
+    if (!works || !deletes) throw const KeystoreUnavailable();
+    stored = null;
+  }
+}
+
+/// A disk on which the file at [path] can't be deleted.
+base class StubbornDisk extends IOOverrides {
+  StubbornDisk(this.path);
+
+  final String path;
+
+  @override
+  File createFile(String path) =>
+      path == this.path ? _StubbornFile() : super.createFile(path);
+}
+
+class _StubbornFile extends Fake implements File {
+  @override
+  Future<File> delete({bool recursive = false}) =>
+      throw const FileSystemException('stubborn');
+}
+
+/// What flutter_secure_storage 11.2.0 reports on Android: always this code, and
+/// the Java stack trace as details.
+PlatformException androidError(List<String> causes) => PlatformException(
+  code: 'Exception encountered',
+  message: causes.first.split(': ').skip(1).join(': '),
+  details:
+      '${causes.join('\n\tat android.os.Handler.dispatchMessage'
+      '(Handler.java:106)\n\t... 12 more\nCaused by: ')}\n\t... 9 more\n',
+);
+
+/// The plugin gives any InvalidKeyException this message, also that of a
+/// keystore that is locked.
+const _invalidKey =
+    'java.lang.Exception: Key mismatch after algorithm change (Invalid key, '
+    'key type incompatible with cipher). Enable migrateOnAlgorithmChange=true '
+    'to preserve data, or resetOnError=true to delete.';
+
+/// The key that wraps the plugin's own was replaced.
+final wrappingKeyLost = androidError([
+  _invalidKey,
+  'java.security.InvalidKeyException: Failed to unwrap key',
+  'javax.crypto.BadPaddingException',
+  'android.security.KeyStoreException: Invalid argument',
+]);
 
 /// Another process that holds the lock on [path] until it is killed.
 Future<Process> holdLockElsewhere(String path) async {
@@ -339,6 +408,213 @@ void main() {
     });
   });
 
+  group('deleting:', () {
+    late MemoryKeystore keystore;
+    setUp(() => keystore = MemoryKeystore());
+
+    Future<void> delete() => deleteTalkStore('alice', keystore, directory: dir);
+
+    /// A store as a crash leaves it: a change that was not finished, and the
+    /// files that belong to it, in the journal [mode].
+    Future<void> crashedStore(String mode) async {
+      final database = await open(keystore);
+      await database.rawQuery('PRAGMA journal_mode = $mode');
+      await database.execute('CREATE TABLE t (v TEXT)');
+      await database.insert('t', {'v': 'old'});
+      final files = <String, List<int>>{};
+      await database.transaction((txn) async {
+        await txn.update('t', {'v': 'unfinished'});
+        for (final file in dir.listSync().whereType<File>()) {
+          files[file.path] = file.readAsBytesSync();
+        }
+      });
+      await database.close();
+      files.forEach((path, bytes) => File(path).writeAsBytesSync(bytes));
+    }
+
+    Future<List<Object?>> tables() async {
+      final database = await open(keystore);
+      final rows = await database.rawQuery('SELECT name FROM sqlite_master');
+      // Also that it can be written to.
+      await database.execute('CREATE TABLE IF NOT EXISTS n (v TEXT)');
+      await database.close();
+      return [for (final row in rows) row['name']];
+    }
+
+    test('only the files of the store go, and the key', () async {
+      await crashedStore('DELETE');
+      final own = ['', '-wal', '-shm', '-journal'].map((s) => 'alice.db$s');
+      final others = [
+        'alice.db.lock',
+        'alice.db-backup',
+        'alice.db-wal2',
+        'alice.dbx',
+        'alice',
+        'malice.db',
+        'bob.db',
+        'bob.db-journal',
+      ];
+      for (final name in [...own, ...others]) {
+        final file = File('${dir.path}/$name');
+        if (!file.existsSync()) file.createSync();
+      }
+      Directory('${dir.path}/alice.db.d').createSync();
+
+      await delete();
+
+      expect(
+        dir.listSync().map((e) => e.uri.pathSegments.lastWhere((s) => s != '')),
+        unorderedEquals([...others, 'alice.db.d']),
+      );
+      expect(keystore.stored, isNull);
+      expect(await tables(), isEmpty);
+      expect(keystore.created, 2);
+    });
+
+    test('of a symbolic link only the link goes', () async {
+      final elsewhere = Directory('${dir.path}/elsewhere')..createSync();
+      final target = File('${elsewhere.path}/precious')
+        ..writeAsStringSync('precious');
+      Link('${dir.path}/alice.db').createSync(target.path);
+      Link('${dir.path}/alice.db-wal').createSync(elsewhere.path);
+      Link('${dir.path}/alice.db-shm').createSync('${dir.path}/nowhere');
+
+      await delete();
+
+      expect(target.readAsStringSync(), 'precious');
+      expect(
+        dir.listSync(followLinks: false).map((e) => e.path),
+        unorderedEquals([elsewhere.path, '${dir.path}/alice.db.lock']),
+      );
+    });
+
+    test('a directory in the way is not deleted', () async {
+      final inside = File('${dir.path}/alice.db/file')
+        ..createSync(recursive: true);
+      await expectLater(delete(), throwsA(isA<FileSystemException>()));
+      expect(inside.existsSync(), isTrue);
+    });
+
+    test('works with no store, no directory, and no key', () async {
+      dir.deleteSync();
+      await delete();
+      await delete();
+      expect(await tables(), isEmpty);
+    });
+
+    test('works without the key or with a damaged one', () async {
+      await crashedStore('DELETE');
+      keystore.stored = null;
+      await delete();
+      expect(await tables(), isEmpty);
+
+      keystore.stored = Uint8List(5);
+      await expectLater(open(keystore), throwsA(isA<StoreKeyWrong>()));
+      await delete();
+      expect(await tables(), isEmpty);
+    });
+
+    test('a keystore that fails: typed error, nothing is deleted', () async {
+      await crashedStore('DELETE');
+      final before = filesOnDisk();
+      expect(before, hasLength(2));
+      keystore.works = false;
+
+      await expectLater(delete(), throwsA(isA<KeystoreUnavailable>()));
+
+      expect(filesOnDisk(), before);
+      keystore.works = true;
+      expect(await tables(), ['t']);
+      await delete();
+      expect(await tables(), isEmpty);
+    });
+
+    for (final mode in ['DELETE', 'WAL']) {
+      test('stopped anywhere, it is the old store or none ($mode)', () async {
+        for (final stop in ['', '-wal', '-shm', '-journal', 'key']) {
+          await crashedStore(mode);
+          final before = filesOnDisk();
+          final key = keystore.stored;
+          final path = '${dir.path}/alice.db$stop';
+          if (stop != 'key') File(path).createSync();
+          keystore.deletes = stop != 'key';
+
+          await expectLater(
+            IOOverrides.runWithIOOverrides(delete, StubbornDisk(path)),
+            throwsA(
+              stop == '' ? isA<FileSystemException>() : isA<StoreNotDeleted>(),
+            ),
+            reason: stop,
+          );
+          expect(keystore.stored, same(key), reason: stop);
+          if (stop == '') expect(filesOnDisk(), before);
+          expect(await tables(), stop == '' ? ['t'] : isEmpty, reason: stop);
+
+          keystore.deletes = true;
+          await delete();
+          expect(filesOnDisk(), isEmpty, reason: stop);
+          expect(keystore.stored, isNull, reason: stop);
+        }
+      });
+    }
+
+    test('refused while the store is open or being opened', () async {
+      final stepped = SteppedKeystore();
+      final opening = open(stepped);
+      await pumpEventQueue();
+      await expectLater(delete(), throwsA(isA<StoreInUse>()));
+      await stepped.step();
+      await stepped.step();
+      final database = await opening;
+      keystore.stored = stepped.stored;
+      await database.execute('CREATE TABLE t (v TEXT)');
+      await expectLater(delete(), throwsA(isA<StoreInUse>()));
+      expect(keystore.stored, isNotNull);
+      await database.insert('t', {'v': 'still works'});
+      await database.close();
+      expect(await tables(), ['t']);
+      await delete();
+      expect(await tables(), isEmpty);
+    });
+
+    test('refused while another process has the store', () async {
+      await crashedStore('DELETE');
+      final before = filesOnDisk();
+      final other = await holdLockElsewhere('${dir.path}/alice.db.lock');
+
+      await expectLater(delete(), throwsA(isA<StoreInUse>()));
+
+      expect(filesOnDisk(), before);
+      expect(keystore.stored, isNotNull);
+      other.kill(ProcessSignal.sigkill);
+      await other.exitCode;
+      expect(await tables(), ['t']);
+    });
+
+    test('opening waits for it, and nobody else gets the store', () async {
+      final stepped = SteppedKeystore()..stored = key;
+      await (await open()).close();
+      final deleting = deleteTalkStore('alice', stepped, directory: dir);
+      final opening = open(keystore);
+      await pumpEventQueue();
+      await expectLater(
+        holdLockElsewhere('${dir.path}/alice.db.lock'),
+        throwsStateError,
+      );
+      expect(keystore.created, 0);
+
+      await stepped.step();
+      while (stepped._waiting.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      await stepped.step();
+      await deleting;
+      await (await opening).close();
+      expect(stepped.stored, isNull);
+      expect(keystore.created, 1);
+    });
+  });
+
   test('a wrong key does not open the store, and leaves it alone', () async {
     final database = await open();
     await database.execute('CREATE TABLE t (v TEXT)');
@@ -480,6 +756,8 @@ void main() {
             return keystore[name];
           case 'write':
             keystore[name!] = (call.arguments as Map)['value'] as String;
+          case 'delete':
+            keystore.remove(name);
         }
         return null;
       });
@@ -549,6 +827,176 @@ void main() {
         throwsA(isA<StoreKeyWrong>()),
       );
       expect(keystore['talk_store_key'], 'not base64!');
+    });
+
+    test('deletes its key and nothing else', () async {
+      keystore['other'] = 'value';
+      final first = await SecureStorageKeyProvider().key();
+      await SecureStorageKeyProvider().delete();
+      expect(keystore, {'other': 'value'});
+      await SecureStorageKeyProvider().delete();
+      expect(await SecureStorageKeyProvider().key(), isNot(first));
+    });
+
+    test('a key that is not deleted is reported', () async {
+      final unavailable = throwsA(isA<KeystoreUnavailable>());
+      final stored = base64Encode(key);
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'read' ? stored : null,
+      );
+      await expectLater(SecureStorageKeyProvider().delete(), unavailable);
+      messenger.setMockMethodCallHandler(
+        channel,
+        (_) => throw PlatformException(code: 'Libsecret error'),
+      );
+      await expectLater(SecureStorageKeyProvider().delete(), unavailable);
+    });
+
+    group('on Android,', () {
+      /// Fails like the plugin: before every call it unwraps its own key, so
+      /// while that throws [error] a deletion fails too, unless it may reset.
+      void failWith(PlatformException error) {
+        var broken = true;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          final arguments = call.arguments as Map;
+          if (broken) {
+            if ((arguments['options'] as Map)['resetOnError'] != 'true') {
+              throw error;
+            }
+            keystore.clear();
+            broken = false;
+          }
+          final name = arguments['key'] as String;
+          switch (call.method) {
+            case 'read':
+              return keystore[name];
+            case 'write':
+              keystore[name] = arguments['value'] as String;
+            case 'delete':
+              keystore.remove(name);
+          }
+          return null;
+        });
+      }
+
+      Future<void> delete() =>
+          deleteTalkStore('alice', SecureStorageKeyProvider(), directory: dir);
+
+      Future<void> storeWithTable() async {
+        final database = await open(SecureStorageKeyProvider());
+        await database.execute('CREATE TABLE t (v TEXT)');
+        await database.close();
+      }
+
+      final unreadable = {
+        'the wrapping key was replaced': wrappingKeyLost,
+        'the same, reported directly': androidError([
+          _invalidKey.replaceFirst(
+            'Invalid key, key type incompatible with cipher',
+            'Bad padding, wrong key for cipher algorithm',
+          ),
+          'javax.crypto.BadPaddingException',
+        ]),
+        'the wrapping key is gone for good': androidError([
+          _invalidKey,
+          'android.security.keystore.KeyPermanentlyInvalidatedException: '
+              'Key permanently invalidated',
+        ]),
+        'the value does not fit the key': androidError([
+          'javax.crypto.AEADBadTagException: error:1e000065:Cipher '
+              'functions:OPENSSL_internal:BAD_DECRYPT',
+        ]),
+      };
+      for (final MapEntry(key: reason, value: error) in unreadable.entries) {
+        test('$reason: typed, kept by opening, can be deleted', () async {
+          await storeWithTable();
+          final before = filesOnDisk();
+          final stored = {...keystore};
+          failWith(error);
+
+          await expectLater(
+            open(SecureStorageKeyProvider()),
+            throwsA(
+              isA<StoreKeyUnreadable>().having(
+                (e) => e.message,
+                'message',
+                allOf(contains('Nothing was deleted'), contains('restart')),
+              ),
+            ),
+          );
+          expect(filesOnDisk(), before);
+          expect(keystore, stored);
+
+          await delete();
+          expect(filesOnDisk(), isEmpty);
+          expect(keystore, isEmpty);
+          final database = await open(SecureStorageKeyProvider());
+          expect(await database.rawQuery('SELECT * FROM sqlite_master'), []);
+          await database.close();
+        });
+      }
+
+      test(
+        'without a store an unreadable key is not replaced either',
+        () async {
+          keystore['talk_store_key'] = 'unreadable';
+          failWith(wrappingKeyLost);
+          await expectLater(
+            open(SecureStorageKeyProvider()),
+            throwsA(isA<StoreKeyUnreadable>()),
+          );
+          expect(filesOnDisk(), isEmpty);
+          expect(keystore, {'talk_store_key': 'unreadable'});
+        },
+      );
+
+      final unavailable = {
+        'the phone is locked': androidError([
+          _invalidKey,
+          'android.security.keystore.UserNotAuthenticatedException: '
+              'User not authenticated',
+        ]),
+        'the keystore service fails': androidError([
+          _invalidKey,
+          'java.security.InvalidKeyException: Keystore operation failed',
+          'android.security.KeyStoreException: System error',
+        ]),
+        'unwrapping fails for an unknown reason': androidError([
+          _invalidKey,
+          'java.security.InvalidKeyException: Failed to unwrap key',
+          'javax.crypto.IllegalBlockSizeException',
+          'android.security.KeyStoreException: Unknown error',
+        ]),
+        'the keystore cannot be loaded': androidError([
+          'java.security.UnrecoverableKeyException: Failed to obtain '
+              'information about key',
+          'android.security.KeyStoreException: System error',
+        ]),
+        'only a message names the error': androidError([
+          'java.lang.Exception: no javax.crypto.BadPaddingException',
+        ]),
+        'there is no stack trace': PlatformException(
+          code: 'Exception encountered',
+          message: 'javax.crypto.BadPaddingException',
+        ),
+      };
+      for (final MapEntry(key: reason, value: error) in unavailable.entries) {
+        test('$reason: unavailable, nothing is deleted', () async {
+          await storeWithTable();
+          final before = filesOnDisk();
+          final stored = {...keystore};
+          failWith(error);
+
+          final refused = throwsA(isA<KeystoreUnavailable>());
+          await expectLater(open(SecureStorageKeyProvider()), refused);
+          await expectLater(delete(), refused);
+          await expectLater(SecureStorageKeyProvider().delete(), refused);
+
+          expect(filesOnDisk(), before);
+          expect(keystore, stored);
+        });
+      }
     });
 
     test('Android never wipes or rewrites the key after an error', () {
