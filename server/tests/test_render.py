@@ -143,6 +143,9 @@ class Render(unittest.TestCase):
         for key in ("per_room", "per_issuer"):  # a group of about 30 at once, but not a stream of invites
             self.assertTrue(30 <= limits[key][1] <= 50 and limits[key][0] <= 0.1, limits)
         self.assertTrue(limits["per_user"][1] <= 10 and limits["per_user"][0] <= 0.003, limits)
+        # Synapse counts every invite, and every new room, as a message of the person who does it too.
+        messages = int(re.search(r"(?m)^rc_message: \{ per_second: 1, burst_count: (\d+) \}$", config)[1])
+        self.assertTrue(limits["per_room"][1] + 5 <= messages <= 60, messages)
 
     def test_well_known(self):
         body = json.loads(re.search(r"respond `(\{\"m\.homeserver.*)`", self.caddy).group(1))

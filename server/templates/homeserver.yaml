@@ -60,8 +60,9 @@ rc_login:
   failed_attempts: { per_second: 0.1, burst_count: 20 }
 rc_registration: { per_second: 0.05, burst_count: 10 }
 rc_registration_token_validity: { per_second: 0.05, burst_count: 5 }
-# Calls send key and keep-alive events in bursts.
-rc_message: { per_second: 1, burst_count: 30 }
+# Calls send key and keep-alive events in bursts. Synapse also counts every invite as a message of the person who
+# sends it, so this must be above the invite limits below, or it is the one that stops a group of 30.
+rc_message: { per_second: 1, burst_count: 50 }
 # Somebody can make a group of about 30, or add as many one by one; after that it is 6 invites a minute.
 # per_room is also the most people one new group can start with. per_user is about the invited person.
 rc_invites:
