@@ -92,11 +92,13 @@ void main() {
     expect(image.getPixel(100, 450).r, lessThan(60));
   });
 
-  test('a small one keeps its size, and what is clear turns white', () async {
-    final clear = img.Image(width: 90, height: 60, numChannels: 4);
-    final image = img.decodeJpg((await pick(img.encodePng(clear)))!)!;
+  test('a small one keeps its size, and white shows through', () async {
+    final faint = img.Image(width: 90, height: 60, numChannels: 4)
+      ..clear(img.ColorRgba8(255, 0, 0, 128));
+    final image = img.decodeJpg((await pick(img.encodePng(faint)))!)!;
     expect((image.width, image.height), (60, 60));
-    expect(image.getPixel(30, 30).r, greaterThan(250));
+    expect(image.getPixel(30, 30).r, greaterThan(240));
+    expect(image.getPixel(30, 30).g, closeTo(127, 10));
   });
 
   test('none picked, or something else than a picture', () async {
