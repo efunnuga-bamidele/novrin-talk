@@ -50,9 +50,9 @@ class TalkClient {
   /// that was closed stays until the next [open].
   static final _clients = <String, Future<TalkClient>>{};
 
-  /// The paths of [_clients] that are not open yet. They may not have the lock
-  /// of the store so far.
-  static final _opening = <String>{};
+  /// The path of each [open] that has not returned yet, once per call. It may
+  /// not have the lock of the store so far, or be waiting for a [dispose].
+  static final _opening = <String>[];
 
   final _SdkClient _raw;
   final PendingRegistrations _pending;
@@ -87,9 +87,11 @@ class TalkClient {
     Future<void> Function() initEncryption = flutter_vodozemac.init,
     @visibleForTesting http.Client? transport,
   }) async {
+    String? path;
     try {
       directory ??= await getApplicationSupportDirectory();
-      final path = '${directory.path}/$name.db';
+      path = '${directory.path}/$name.db';
+      _opening.add(path);
       while (_clients.containsKey(path)) {
         final current = _clients[path]!;
         final client = await current;
@@ -102,14 +104,11 @@ class TalkClient {
 
       final client = _open(name, keys, directory, initEncryption, transport);
       _clients[path] = client;
-      _opening.add(path);
       try {
         return await client;
       } catch (_) {
         if (identical(_clients[path], client)) _clients.remove(path);
         rethrow;
-      } finally {
-        _opening.remove(path);
       }
     } on FileSystemException {
       throw const StorageUnavailable();
@@ -117,6 +116,8 @@ class TalkClient {
       throw const StorageUnavailable();
     } on DatabaseException {
       throw const StorageUnavailable();
+    } finally {
+      _opening.remove(path);
     }
   }
 
