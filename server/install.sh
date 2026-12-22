@@ -244,7 +244,7 @@ else
   python3 "$HERE/render.py" --server-name "$name" --secrets "$STATE/secrets" --out "$work/new"
   # The containers run as this user; the folder above stays root's.
   chown "$UID_TALK:$UID_TALK" "$STATE"/secrets/{synapse.yaml,lkjwt.yaml,livekit.keys}
-  cp -r "$work/new/conf/." "$CONF/"
+  cp -R "$work/new/conf/." "$CONF/"
   if [[ ! -f $CONF/refuse.key ]]; then # shown to clients that ask the public port for another name
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj /CN=invalid \
       -addext subjectAltName=DNS:invalid -keyout "$CONF/refuse.key" -out "$CONF/refuse.crt" 2>/dev/null
