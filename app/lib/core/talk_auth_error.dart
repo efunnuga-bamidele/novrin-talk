@@ -97,6 +97,19 @@ class OtherAccountOnDevice extends TalkAuthError {
   final String username;
 }
 
+/// The server ended the session on this device, and `TalkClient.connect` was
+/// given a server that the account does not belong to.
+class OtherServer extends TalkAuthError {
+  const OtherServer(this.serverName)
+    : super(
+        'The account on this device belongs to $serverName. Connect to that '
+        'server, or log out first to delete its messages.',
+      );
+
+  /// The domain of the account's user ID.
+  final String serverName;
+}
+
 /// A refusal without a class of its own.
 class AuthRefused extends TalkAuthError {
   const AuthRefused(this.code) : super('The server refused this ($code).');

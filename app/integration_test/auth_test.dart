@@ -270,10 +270,14 @@ void main() {
       timeout: const Duration(seconds: 40),
     );
 
-    await client.connect(testServer);
+    await client.connect(proxy.url);
     expect(client.raw.homeserver, homeserver);
+    // Not the server this session came from, though it has the same accounts.
+    await expectLater(client.connect(testServer), throwsA(isA<OtherServer>()));
+    expect(client.raw.homeserver, homeserver);
+    await proxy.stop();
     await expectLater(
-      client.connect('http://127.0.0.1:1'),
+      client.connect(proxy.url),
       throwsA(isA<ServerUnreachable>()),
     );
     expect(client.raw.homeserver, homeserver);

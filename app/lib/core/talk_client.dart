@@ -71,6 +71,7 @@ class TalkClient {
     Directory? directory,
     @visibleForTesting
     Future<void> Function() initEncryption = flutter_vodozemac.init,
+    @visibleForTesting http.Client? transport,
   }) async {
     if (!vodozemac.isInitialized()) {
       try {
@@ -89,7 +90,7 @@ class TalkClient {
       keys ?? SecureStorageKeyProvider(),
       directory: directory,
     );
-    final httpClient = SecureHttpClient();
+    final httpClient = SecureHttpClient(transport);
     try {
       return TalkClient._(
         _SdkClient(
@@ -131,10 +132,15 @@ class TalkClient {
   /// Finds the server and checks that it answers. Needed before [register] and
   /// [login], but not before [restore], nor after the server ended the session.
   ///
+  /// In [SessionState.signedOutByServer] only the server of that account is
+  /// accepted: the one its session came from, or the one that the domain of its
+  /// user ID points to. Throws [OtherServer] for any other.
+  ///
   /// Throws a [StateError] while signed in.
   Future<void> connect(String serverName) => _exclusive(() async {
     await _requireNoSession();
     final url = await discoverHomeserver(parseServerAddress(serverName), _http);
+    if (_raw.rejected) await _requireOwnServer(url);
     // Not with the SDK's client, which would take over the address and so send
     // it the token of a session.
     await matrix.MatrixApi(homeserver: url, httpClient: _http).getVersions();
@@ -323,6 +329,15 @@ class TalkClient {
   Future<void> _requireNoSession() async {
     await _ensureRestored();
     if (_raw.isLogged()) throw StateError('already signed in');
+  }
+
+  /// The next sign-in sends a password to [url], and hands it the kept session
+  /// if it answers with the same user ID. Any server can do that.
+  Future<void> _requireOwnServer(Uri url) async {
+    if (url == _raw.homeserver) return;
+    final domain = _raw.userID!.domain!;
+    final own = await discoverHomeserver(parseServerAddress(domain), _http);
+    if (url != own) throw OtherServer(domain);
   }
 
   Future<Uri> _serverForSignIn() async {
