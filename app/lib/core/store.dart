@@ -73,6 +73,17 @@ class StoreInUse extends TalkStoreError {
       );
 }
 
+/// The files of the store can't be read or written, for example because the
+/// disk is full.
+class StorageUnavailable extends TalkStoreError {
+  const StorageUnavailable()
+    : super(
+        "Novrin Talk can't use its storage. The disk may be full, or the app "
+        'may not have access to it. Nothing was deleted. Try again after '
+        'checking that.',
+      );
+}
+
 const _keyLength = 32;
 
 /// Where the 32-byte key of the encrypted store comes from.

@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart' as matrix;
 // ignore: implementation_imports, the SDK throws it but does not export it.
 import 'package:matrix/src/utils/client_init_exception.dart' as matrix;
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:vodozemac/vodozemac.dart' as vodozemac;
 
@@ -73,6 +74,24 @@ class TalkClient {
     Future<void> Function() initEncryption = flutter_vodozemac.init,
     @visibleForTesting http.Client? transport,
   }) async {
+    try {
+      return await _open(name, keys, directory, initEncryption, transport);
+    } on FileSystemException {
+      throw const StorageUnavailable();
+    } on MissingPlatformDirectoryException {
+      throw const StorageUnavailable();
+    } on DatabaseException {
+      throw const StorageUnavailable();
+    }
+  }
+
+  static Future<TalkClient> _open(
+    String name,
+    StoreKeyProvider? keys,
+    Directory? directory,
+    Future<void> Function() initEncryption,
+    http.Client? transport,
+  ) async {
     if (!vodozemac.isInitialized()) {
       try {
         await initEncryption();
