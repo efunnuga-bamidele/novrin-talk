@@ -212,7 +212,7 @@ class Install(unittest.TestCase):
         (nightly / "novrin-talk").mkdir(parents=True)
         for name in ("novrin-talk/talk.tar", "novrin-talk/.talk.tar.partial", "novrin-talk/.talk.tar.db", "other-app.sql"):
             (nightly / name).write_text("data")
-        (self.root / "var/log/caddy/novrin-talk-login-2026-12-01.log").write_text("old sign-ins")
+        (self.root / "var/log/caddy/novrin-talk/novrin-talk-login-2026-12-01.log").write_text("old sign-ins")
         before = self.tree()
         for answer in ("", "\n", "yes\n", "talk.example.com\n"):
             with self.subTest(answer):
@@ -234,6 +234,44 @@ class Install(unittest.TestCase):
         done = self.install("--uninstall", "--delete-data", answer=NAME + "\n")
         self.assertIn("is a link", done.stderr)
         self.assertTrue((elsewhere / "secrets/synapse.yaml").exists())
+
+    def caddy_logs(self, mode):
+        logs = self.root / "var/log/caddy"
+        logs.mkdir(parents=True, exist_ok=True)
+        logs.chmod(mode)
+        return logs, lambda: stat.S_IMODE(logs.stat().st_mode)
+
+    def test_caddys_log_folder_keeps_its_mode(self):
+        for mode in (0o750, 0o700, 0o755):
+            with self.subTest(oct(mode)):
+                logs, now = self.caddy_logs(mode)
+                for args in (["--server-name", NAME], ["--server-name", NAME], ["--uninstall"]):
+                    self.assertEqual(self.install(*args).returncode, 0)
+                    self.assertEqual(now(), mode)
+                self.assertEqual(stat.S_IMODE((logs / "novrin-talk").stat().st_mode), 0o750)
+
+    def test_caddys_log_folder_is_private_when_it_is_new(self):
+        self.assertEqual(self.install("--server-name", NAME).returncode, 0)
+        self.assertEqual(stat.S_IMODE((self.root / "var/log/caddy").stat().st_mode), 0o750)
+
+    def test_the_mode_an_older_install_changed_is_put_back(self):
+        """Its sign-in log straight in Caddy's folder shows that it was there; it set 0755."""
+        for args in (["--server-name", NAME], ["--uninstall"]):
+            for mode, after in ((0o755, 0o750), (0o700, 0o700)):
+                with self.subTest(args=args, mode=oct(mode)):
+                    logs, now = self.caddy_logs(mode)
+                    for name in ("novrin-talk-login.log", "novrin-talk-login-2026-12-01.log", "access.log"):
+                        (logs / name).write_text(name)
+                    dry = self.install(*args, "--dry-run")
+                    self.assertEqual((dry.returncode, now()), (0, mode), dry.stderr)
+                    self.assertTrue((logs / "novrin-talk-login.log").exists())
+                    done = self.install(*args)
+                    self.assertEqual((done.returncode, now()), (0, after), done.stderr)
+                    self.assertEqual(sorted(p.name for p in logs.iterdir()), ["access.log", "novrin-talk"])
+                    self.assertEqual((logs / "novrin-talk/novrin-talk-login.log").read_text(), "novrin-talk-login.log")
+                    logs.chmod(0o755)  # by somebody else, later
+                    self.assertEqual(self.install(*args).returncode, 0)
+                    self.assertEqual(now(), 0o755)
 
     def test_policy_loaded_at_boot_is_changed_in_place(self):
         self.policies = "novrin-talk allow-host-ipv6"

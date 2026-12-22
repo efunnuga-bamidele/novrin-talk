@@ -22,7 +22,7 @@ DEFAULTS = {
     "STATE": "/var/lib/novrin-talk",
     "SECRETS": "/var/lib/novrin-talk/secrets",
     "CONF": "/etc/novrin-talk",
-    "LOG": "/var/log/caddy/novrin-talk-login.log",
+    "LOG": "/var/log/caddy/novrin-talk/novrin-talk-login.log",
     "SUBNET": "10.189.40",
     "UID": "991",
     "PUBLIC_PORT": "8443",

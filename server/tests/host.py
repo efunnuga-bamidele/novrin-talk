@@ -36,7 +36,8 @@ device=$(ip -4 route show default | sed 's/.* dev \([^ ]*\).*/\1/')
 echo '<zone><short>h</short><interface name="'"$device"'"/><port protocol="tcp" port="1025-65535"/><port protocol="udp" port="1025-65535"/></zone>' >/etc/firewalld/zones/novrin-home.xml
 sed -i 's/^DefaultZone=.*/DefaultZone=novrin-public/' /etc/firewalld/firewalld.conf
 systemctl restart firewalld
-systemctl start caddy
+install -d -m 0750 -o caddy -g caddy /var/log/caddy  # as on Novrin
+systemctl start caddy fail2ban
 # Stands in for the STUN servers: says that the home's public address is the one in /run/public.
 cat >/root/stun.py <<'PY'
 import socket, struct
@@ -123,6 +124,7 @@ def main():
             before = host(FIREWALL)
             print(install(), flush=True)
             probe()
+            sign_in_log()
             restores()
             controls()
             new_address()
@@ -171,6 +173,17 @@ def restores():
     version(old)
     said = host("talk-admin restore --overwrite /root/newer.tar 2>&1", must=False)
     check("runs as before" in said and len(names()) == len(before) + 1 and up(), "a backup Synapse cannot start on: the old data is back", said[-600:])
+
+
+def sign_in_log():
+    mode = lambda: host("stat -c '%a %U' /var/log/caddy").strip()
+    log = "/var/log/caddy/novrin-talk/novrin-talk-login.log"
+    host(f"curl -sk --resolve {NAME}:8443:{LAN} -d '{{}}' https://{NAME}:8443/_matrix/client/v3/login")
+    check(mode() == "750 caddy" and "/login" in host(f"cat {log}"), "Caddy's log folder is as before, and sign-ins are logged", mode())
+    check(log in host("fail2ban-client status novrin-talk"), "fail2ban watches that log")
+    host(f"mv {log} /var/log/caddy/ && rmdir /var/log/caddy/novrin-talk && chmod 755 /var/log/caddy")
+    install()
+    check(mode() == "750 caddy" and "/login" in host(f"cat {log}"), "after an older version, the mode is put back and the log moved", mode())
 
 
 def new_address():

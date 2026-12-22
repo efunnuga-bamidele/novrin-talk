@@ -5,7 +5,7 @@
 enabled = true
 backend = auto
 filter = novrin-talk
-logpath = /var/log/caddy/novrin-talk-login.log
+logpath = /var/log/caddy/novrin-talk/novrin-talk-login.log
 skip_if_nologs = true
 port = 8443
 maxretry = 10

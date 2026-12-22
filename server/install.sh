@@ -17,7 +17,8 @@ ROOT=${TALK_ROOT:-} # the tests install into a scratch directory
 STATE=$ROOT/var/lib/novrin-talk
 CONF=$ROOT/etc/novrin-talk
 UNITS=$ROOT/etc/containers/systemd
-LOG=$ROOT/var/log/caddy/novrin-talk-login.log
+CADDY_LOGS=$ROOT/var/log/caddy
+LOG=$CADDY_LOGS/novrin-talk/novrin-talk-login.log
 JAIL=$ROOT/etc/fail2ban/jail.d/novrin-talk.local
 FILTER=$ROOT/etc/fail2ban/filter.d/novrin-talk.conf
 BACKUP_DROPIN=$ROOT/etc/systemd/system/novrin-backup.service.d/50-novrin-talk.conf
@@ -148,6 +149,19 @@ set_live_rules() {
 }
 policy_subnet() { sed -n 's/.*<source address="\([^"]*\)".*/\1/p' "$1" | head -n 1; }
 
+# The sign-in log has its own folder in Caddy's, where SELinux lets Caddy write and fail2ban read. Earlier versions
+# put the log straight into Caddy's folder and set that to 0755. Such a log there shows that this happened: move it,
+# and take back what 0755 added to Novrin's 0750. Without one, the folder's mode is not this script's business.
+tidy_caddy_logs() {
+  local old
+  [[ -f $CADDY_LOGS/novrin-talk-login.log ]] || return 0
+  [[ $(stat -c %a "$CADDY_LOGS") != 755 ]] || run chmod 0750 "$CADDY_LOGS"
+  [[ -d $(dirname "$LOG") ]] || run install -d -m 0750 -o caddy -g caddy "$(dirname "$LOG")"
+  for old in "$CADDY_LOGS"/novrin-talk-login.log "$CADDY_LOGS"/novrin-talk-login-*; do
+    [[ ! -f $old ]] || run mv -f -- "$old" "$(dirname "$LOG")/"
+  done
+}
+
 delete_folder() { # one of this script's own folders, and never through a link
   case $1 in "$STATE" | "$CONF") ;; *) die "not a folder of Novrin Talk: $1" ;; esac
   [[ ! -L $1 ]] || die "$1 is a link. Look at it and delete it yourself"
@@ -163,6 +177,7 @@ if ((uninstall)); then
   fi
   say "Caddy: take the Talk site out"
   if ((dry)); then echo "    would remove: $SITE and reload Caddy"; elif [[ -f $SITE ]]; then activate_site ''; fi
+  tidy_caddy_logs
   say "Services: ${SERVICES[*]}"
   [[ ! -f $TIMER.timer ]] || run systemctl disable --now novrin-talk-address.timer || true
   for s in "${SERVICES[@]}"; do run systemctl stop "$s.service" || true; done
@@ -194,6 +209,7 @@ if ((uninstall)); then
     say "Data: $STATE, $CONF, $NIGHTLY and the sign-in log"
     delete_folder "$STATE"
     run rm -f -- "$NIGHTLY/talk.tar" "$NIGHTLY/.talk.tar.partial" "$NIGHTLY/.talk.tar.db" "$LOG" "${LOG%.log}"-*
+    [[ ! -d $(dirname "$LOG") ]] || run rmdir -- "$(dirname "$LOG")" || true
     [[ ! -d $NIGHTLY || -L $NIGHTLY ]] || run rmdir -- "$NIGHTLY" || true
     delete_folder "$CONF"
     cat <<TEXT
@@ -254,9 +270,11 @@ else
   install -m 0755 "$HERE/bin/novrin-talk-address" "$ADDRESS"
   install -m 0644 "$HERE"/systemd/novrin-talk-address.* "$(dirname "$TIMER")/"
   install -m 0644 "$work"/new/quadlets/* "$UNITS/"
-  install -d -m 0755 -o caddy -g caddy "$(dirname "$LOG")"
+  tidy_caddy_logs
+  [[ -d $CADDY_LOGS ]] || install -d -m 0750 -o caddy -g caddy "$CADDY_LOGS"
+  install -d -m 0750 -o caddy -g caddy "$(dirname "$LOG")"
   [[ -f $LOG ]] || install -m 0640 -o caddy -g caddy /dev/null "$LOG"
-  ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$(dirname "$LOG")" "$ADMIN" "$ADDRESS" "$TIMER".*
+  ! command -v restorecon >/dev/null || restorecon -R "$CONF" "$STATE" "$UNITS" "$CADDY_LOGS" "$ADMIN" "$ADDRESS" "$TIMER".*
 fi
 
 # Before the containers start. The file is for firewalld's next start; the running firewall gets the same rules now.
