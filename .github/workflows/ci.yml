@@ -40,3 +40,31 @@ jobs:
       - name: Test
         working-directory: app
         run: flutter test
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start the dev server
+        run: server/dev/up.sh
+
+      - name: Smoke test
+        run: server/dev/smoke.sh
+
+      # Synapse and Postgres do not log passwords or access tokens.
+      - name: Container logs
+        if: failure()
+        run: |
+          for name in novrin-talk-dev-postgres novrin-talk-dev-synapse; do
+            echo "::group::$name"
+            podman logs --tail 200 "$name" 2>&1 || true
+            echo "::endgroup::"
+          done
+
+      - name: Stop the dev server
+        if: always()
+        run: server/dev/down.sh --wipe

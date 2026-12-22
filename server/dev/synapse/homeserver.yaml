@@ -1,0 +1,60 @@
+# Synapse for development and tests only. Secrets come from a second config
+# file that up.sh generates in server/dev/.secrets.
+server_name: localhost
+report_stats: false
+
+listeners:
+  # Published by the pod on 127.0.0.1 only. No federation listener.
+  - port: 8008
+    type: http
+    bind_addresses: ["0.0.0.0"]
+    resources:
+      - names: [client]
+
+# The password comes from PGPASSWORD.
+database:
+  name: psycopg2
+  args:
+    user: synapse
+    dbname: synapse
+    host: 127.0.0.1
+    port: 5432
+
+media_store_path: /data/media_store
+max_upload_size: 100M
+
+# Accounts only with an invite token.
+enable_registration: true
+registration_requires_token: true
+
+# No federation.
+federation_domain_whitelist: []
+trusted_key_servers: []
+
+# MatrixRTC (calls) needs delayed events (MSC4140). MSC3266 and MSC4222 need no
+# setting in this Synapse version: they are always on.
+max_event_delay_duration: 24h
+
+# Relaxed so tests can run back to back. Not for a real server.
+rc_message: &relaxed { per_second: 1000, burst_count: 1000 }
+rc_registration: *relaxed
+rc_registration_token_validity: *relaxed
+rc_login:
+  address: *relaxed
+  account: *relaxed
+  failed_attempts: *relaxed
+rc_joins:
+  local: *relaxed
+  remote: *relaxed
+rc_joins_per_room: *relaxed
+rc_invites:
+  per_room: *relaxed
+  per_user: *relaxed
+  per_issuer: *relaxed
+rc_room_creation: *relaxed
+rc_delayed_event_mgmt: *relaxed
+rc_media_create: *relaxed
+rc_key_requests: *relaxed
+rc_presence:
+  per_user: *relaxed
+rc_profile: *relaxed
