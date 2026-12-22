@@ -525,6 +525,7 @@ if ((dry)); then
   plan_folder "$sites"
   plan_file "$work/check/novrin-talk.caddyfile" "$SITE" diff
   echo "    would reload Caddy, which also serves your other sites; they stay up"
+  echo "    not checked in a dry run: whether Caddy accepts the Talk site. The real run checks that before the reload"
 else activate_site "$work/new/novrin-talk.caddyfile"; fi
 
 say "Firewall: ${PORTS[*]}"
@@ -585,5 +586,9 @@ Router port forwards to this machine (nothing else):
     external 443/tcp   -> 8443/tcp   the app, sign-in and media. NOT to 443: that has your home sites
     external 7881/tcp  -> 7881/tcp   calls, when UDP is blocked
     external 7882/udp  -> 7882/udp   calls
+Port 8009 is for Talk's own containers. Do not forward it.
+LiveKit (calls) uses this machine's network itself: if somebody took it over, they could reach your home network and
+the apps on this machine. About 7 outside addresses that keep trying wrong passwords can block NEW sign-ins to an
+account whose name they know; devices already signed in keep working.
 Then: sudo talk-admin create-admin YOU, and sudo talk-admin invite for each person.
 TEXT

@@ -52,12 +52,17 @@ private, Tailscale's or in `NOVRIN_LAN6_PREFIXES`.
 `talk-admin invites`, `revoke CODE`, `reset-password USER` (`--keep-devices` to not sign them out).
 Everybody with an account can find everybody else by name. One person can invite 40 people at once, then six a minute.
 One address gets 10 sign-ins, then one a minute; an account takes 20 wrong passwords, then six a minute. If fail2ban runs,
-10 refused sign-ins in 10 minutes ban an outside address for an hour.
+10 refused sign-ins in 10 minutes ban an outside address for an hour, on Talk's own ports only.
+Still, about 7 outside addresses that keep trying wrong passwords can block new sign-ins to an account whose name they
+know, for as long as they go on. Devices that are already signed in keep working.
+Whether a name is taken is told only after a code that works. The code is then held for that sign-up: choose another
+name there. Somebody who closed it instead needs a new code.
 
 ## Update
 
 Look first: `sudo server/install.sh --server-name NAME --dry-run` lists every file, port, restart and reload and changes
-nothing. Then run it without `--dry-run`.
+nothing. It does not check the Caddy configuration, because the Talk site is not in it yet; the real run does, and
+takes the site out again if Caddy refuses it. Then run it without `--dry-run`.
 
 It downloads the new images while everything still runs. Then, before it changes anything, it makes a backup in `/var/lib/novrin-talk/before-update/` and reads it to its end. If that
 fails, or there is no room for it, it stops and nothing is changed. It keeps the newest 3 of its own and deletes no other
@@ -138,6 +143,11 @@ Remove the router forwards yourself.
   this keeps it from reaching the internet or the home network. On this machine, the firewalld policy
   `novrin-talk` lets the containers reach name lookups and Caddy's port 8009, which has only the three
   paths lk-jwt-service needs, and nothing else. Port 8009 hangs up on everybody else.
+- LiveKit is the exception: calls need the host's network. Somebody who took it over could reach the home network, the
+  internet and every app on this machine that listens on 127.0.0.1 or trusts the home. It still has no capability,
+  a read-only system, and sees none of Talk's files but its own two.
+- Each service has a memory limit, so that Talk cannot take the machine's other apps down. The values are in one
+  place, `DEFAULTS` in `render.py`; run `install.sh` again after a change.
 - lk-jwt-service cannot act as a user. With its token somebody who took it over can still ask Synapse whether a
   user is in a room whose id they know, act as the powerless account `_lk_jwt_service`, and hand out call tokens.
   The price: it cannot look after a client's delayed "I left the call" event, so clients do that themselves.
@@ -147,7 +157,7 @@ Remove the router forwards yourself.
 
 Checked on the home server, 22 December 2026, read-only: Caddy runs `/usr/share/novrin-server/caddy/Caddyfile`
 (not `/etc/caddy/Caddyfile`), which imports `/etc/novrin-server/caddy/*.caddyfile` and serves the home
-dashboard on 443; 8443, 7881, 7882 and 13040-13042 are free, and 8443 is not in the app catalogue.
+dashboard on 443; 8443, 8009, 7881, 7882 and 13040-13042 are free, and 8443 is not in the app catalogue.
 
 ## Tests
 
