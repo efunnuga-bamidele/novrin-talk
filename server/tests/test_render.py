@@ -143,7 +143,7 @@ class Render(unittest.TestCase):
 
     def test_homeserver(self):
         config = self.files["conf/synapse/homeserver.yaml"]
-        for line in ("registration_requires_token: true", "federation_domain_whitelist: []", "max_upload_size: 100M",
+        for line in ("registration_requires_token: true", "inhibit_user_in_use_error: true", "federation_domain_whitelist: []", "max_upload_size: 100M",
                      "allow_guest_access: false", "url_preview_enabled: false", "enable_metrics: false", "    x_forwarded: true",
                      "      - names: [client, openid]"):
             self.assertIn(line, config.splitlines())

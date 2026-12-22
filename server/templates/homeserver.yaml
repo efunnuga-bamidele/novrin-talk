@@ -33,6 +33,9 @@ url_preview_enabled: false
 # Accounts only with an invite code.
 enable_registration: true
 registration_requires_token: true
+# Whether a name is taken is told only after a code that works. That code then stays held for this sign-up
+# session: the app must ask for another name in the same session, not start again.
+inhibit_user_in_use_error: true
 allow_guest_access: false
 password_config:
   policy: { enabled: true, minimum_length: 8 }

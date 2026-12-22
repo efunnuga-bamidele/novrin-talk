@@ -230,6 +230,28 @@ def register(user, password, code):
     return status, json.loads(body)
 
 
+def taken_name(stack, password):
+    """Only somebody with a code that works learns that a name is taken, and the code is then still good."""
+    code = re.search(r"Invite code: (\S+)", stack.admin("invite").stdout).group(1)
+    stack.fresh_limits()
+    ask = lambda name, **auth: curl("/_matrix/client/v3/register", data={"username": name, "password": password} | ({"auth": auth} if auth else {}))
+    free, taken = (curl(f"/_matrix/client/v3/register/available?username={name}") for name in ("zed", "ann"))
+    check(free == taken, "without a code, a taken name looks like a free one", (free, taken))
+    status, body = ask("ann")
+    session = json.loads(body).get("session")
+    check(status == 401 and session, "and signing up with it starts like any other", (status, body))
+    status, body = ask("ann", type="m.login.registration_token", token="nonsense", session=session)
+    check(status == 401 and "IN_USE" not in body, "a wrong code does not tell either", (status, body))
+    ask("ann", type="m.login.registration_token", token=code, session=session)
+    status, body = ask("ann", type="m.login.dummy", session=session)
+    check(status == 400 and "M_USER_IN_USE" in body, "with a code that works, one learns that the name is taken", (status, body))
+    status, body = register("cat", password, code)
+    check(status == 401, "the code is then held for that sign-up, so a new one with it is refused", (status, body))
+    status, body = ask("cat", type="m.login.dummy", session=session)
+    check(status == 200, "and the same sign-up goes on with another name", (status, body))
+    stack.fresh_limits()
+
+
 def certificate():
     shown = run("openssl", "s_client", "-connect", f"127.0.0.1:{PUBLIC}", "-servername", NAME, check=False, input="").stdout
     return run("openssl", "x509", "-noout", "-issuer", "-serial", check=False, input=shown).stdout
@@ -503,6 +525,7 @@ def main():
         check(status == 200, "register with an invite", ann)
         check(register("bob", password, code)[0] == 401, "a used code is refused")
         check(f"{code}  used" in one.admin("invites").stdout, "talk-admin invites shows it as used")
+        taken_name(one, password)
         generated = re.search(r"only now\): (\S+)", one.admin("create-admin", "boss", "--generate").stdout).group(1)
         check(login("boss", generated)[0] == 200, "create-admin")
         generated = re.search(r"only now\): (\S+)", one.admin("reset-password", "boss", "--generate").stdout).group(1)
@@ -562,7 +585,7 @@ def main():
         one.admin("backup", archive)
         check(archive.stat().st_mode & 0o777 == 0o600, "the backup is private")
         refused = one.admin("restore", archive, ok=False)
-        check("already has 2 account(s)" in refused.stderr and download(token)[0] == 200,
+        check("already has 3 account(s)" in refused.stderr and download(token)[0] == 200,
               "restore refuses a server with accounts", refused.stderr)
         one.down()
         two.up()
