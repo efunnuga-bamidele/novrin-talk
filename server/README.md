@@ -5,9 +5,10 @@ About 300 MB of memory idle. `dev/` is a separate server for tests.
 
 ## Install
 
-You need Podman 5 or later, a public DNS name that points to your router, and Caddy as a system service
-with `local_certs` in its global options, as Novrin Server has. Without `local_certs` Caddy refuses the
-Talk site, and `install.sh` puts the old configuration back.
+You need Podman 5 or later, a public DNS name that points to your router, Caddy as a system service, and
+firewalld running. The ports are opened in the zone of the network that has the default route, never in
+`public`, `novrin-public`, `drop`, `block` or `external`; `--zone` names another one. The first install
+reloads firewalld once.
 
 ```sh
 sudo server/install.sh --server-name talk.example.org --dry-run   # prints the steps, changes nothing
@@ -42,7 +43,7 @@ the Talk site on its normal port 443, inside the home only.
 ## Manage
 
 `talk-admin invites`, `revoke CODE`, `reset-password USER` (`--keep-devices` to not sign them out).
-After failed sign-ins Synapse slows an account down (5 tries, then one per 100 seconds). If fail2ban runs,
+One address gets 10 sign-ins, then one a minute; an account takes 20 wrong passwords, then six a minute. If fail2ban runs,
 10 refused sign-ins in 10 minutes ban an outside address for an hour.
 
 ## Backup, restore, move to another machine
@@ -70,7 +71,11 @@ forwards yourself.
 - Only the paths in `templates/novrin-talk.caddyfile` answer; the rest is 404, `/_synapse/admin` included.
 - Synapse, lk-jwt-service and LiveKit's API are published on 127.0.0.1 only. PostgreSQL is not published.
 - The containers' network has no way out. lk-jwt-service looks up any server name a caller gives it, and
-  this keeps it from reaching the internet or the home network.
+  this keeps it from reaching the internet or the home network. On this machine, the firewalld policy
+  `novrin-talk` lets the containers reach name lookups and Caddy's port 8009, which has only the three
+  paths lk-jwt-service needs, and nothing else. Port 8009 hangs up on everybody else.
+- Bodies are limited to 2 MiB. Uploads may have 100 MB, after Synapse has accepted the token; each person
+  may upload 5 GB a day and 50 GB in 30 days.
 - No HTTP/3 on 8443: SELinux does not let Caddy take 8443/udp, and Caddy would then not start.
 
 Checked on the home server, 22 December 2026, read-only: Caddy runs `/usr/share/novrin-server/caddy/Caddyfile`
@@ -82,4 +87,5 @@ dashboard on 443; 8443, 7881, 7882 and 13040-13042 are free, and 8443 is not in 
 ```sh
 python3 -m unittest server/tests/test_render.py   # quick, no containers
 server/tests/e2e.py                               # everything in rootless containers, about a minute
+server/tests/host.py                              # install.sh for real, in a container that stands in for the server
 ```
