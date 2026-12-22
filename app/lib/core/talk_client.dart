@@ -46,6 +46,10 @@ class TalkClient {
     };
   }
 
+  /// The clients that are open or being opened, by the path of their store. One
+  /// that was closed stays until the next [open].
+  static final _clients = <String, Future<TalkClient>>{};
+
   final _SdkClient _raw;
   final PendingRegistrations _pending;
   final SecureHttpClient _http;
@@ -64,6 +68,11 @@ class TalkClient {
 
   /// Opens the store, without contacting any server. Call [restore] next.
   ///
+  /// There is one client for a store at a time. While it is being opened or in
+  /// use, further calls return the same one, whatever else they are given, and
+  /// a [dispose] closes it for all of them. While it is being closed, they wait
+  /// and then open a new one.
+  ///
   /// Throws a [TalkStoreError], or [EncryptionUnavailable]. The store is in
   /// the app's own data directory unless [directory] is given.
   static Future<TalkClient> open({
@@ -75,7 +84,26 @@ class TalkClient {
     @visibleForTesting http.Client? transport,
   }) async {
     try {
-      return await _open(name, keys, directory, initEncryption, transport);
+      directory ??= await getApplicationSupportDirectory();
+      final path = '${directory.path}/$name.db';
+      while (_clients.containsKey(path)) {
+        final current = _clients[path]!;
+        final client = await current;
+        final closed = client._disposed ?? client._raw.closing;
+        if (closed == null) return client;
+        // Whoever closed it gets the error, if there is one.
+        await closed.then((_) {}, onError: (_) {});
+        if (identical(_clients[path], current)) _clients.remove(path);
+      }
+
+      final client = _open(name, keys, directory, initEncryption, transport);
+      _clients[path] = client;
+      try {
+        return await client;
+      } catch (_) {
+        if (identical(_clients[path], client)) _clients.remove(path);
+        rethrow;
+      }
     } on FileSystemException {
       throw const StorageUnavailable();
     } on MissingPlatformDirectoryException {
@@ -88,7 +116,7 @@ class TalkClient {
   static Future<TalkClient> _open(
     String name,
     StoreKeyProvider? keys,
-    Directory? directory,
+    Directory directory,
     Future<void> Function() initEncryption,
     http.Client? transport,
   ) async {
@@ -643,7 +671,10 @@ class _SdkClient extends matrix.Client {
   bool rejected = false;
   void Function()? onRejected;
 
-  bool closed = false;
+  /// Completes when the store is closed. Null while the client is in use.
+  Future<void>? closing;
+
+  bool get closed => closing != null;
 
   @override
   bool isLogged() => super.isLogged() && !rejected;
@@ -674,8 +705,6 @@ class _SdkClient extends matrix.Client {
   }
 
   @override
-  Future<void> dispose({bool closeDatabase = true}) {
-    closed = true;
-    return super.dispose(closeDatabase: closeDatabase);
-  }
+  Future<void> dispose({bool closeDatabase = true}) =>
+      closing ??= super.dispose(closeDatabase: closeDatabase);
 }

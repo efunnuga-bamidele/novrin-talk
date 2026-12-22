@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:matrix/matrix.dart' hide Level;
 import 'package:novrin_talk/core/store.dart';
 import 'package:novrin_talk/core/store_lock.dart';
 import 'package:novrin_talk/core/talk_client.dart';
@@ -70,6 +71,54 @@ void main() {
 
       inTheWay.deleteSync();
       await expectWorking(await open());
+    });
+  });
+
+  group('one client at a time:', () {
+    test('opening again returns the client that is there', () async {
+      final [first, second] = await Future.wait([open(), open()]);
+      expect(second, same(first));
+      expect(await open(), same(first));
+      await expectWorking(first);
+
+      await first.dispose();
+      final next = await open();
+      expect(next, isNot(same(first)));
+      await expectWorking(next);
+    });
+
+    test('opening while one is being closed waits for that', () async {
+      final first = await open();
+      final closed = first.dispose();
+      final next = await open();
+      expect(next, isNot(same(first)));
+      await expectWorking(next);
+      await closed;
+      await expectWorking(next);
+    });
+
+    test('a client whose session is unreadable is not returned', () async {
+      final database = await MatrixSdkDatabase.init(
+        'talk',
+        database: await openTalkStore('talk', keys, directory: dir),
+      );
+      await database.storeClient(
+        homeserverUrl: 'https://matrix.example.org',
+        token: 'token',
+        userId: UserId('@ada:example.org'),
+        deviceId: DeviceId('DEVICE'),
+      );
+      await database.close();
+      final first = await open();
+      await expectLater(first.restore(), throwsA(isA<SessionUnreadable>()));
+
+      final next = await open();
+      expect(next, isNot(same(first)));
+      // Belongs to the next one by now.
+      await first.dispose();
+      expect(await open(), same(next));
+      await next.logout();
+      await expectWorking(next);
     });
   });
 }
