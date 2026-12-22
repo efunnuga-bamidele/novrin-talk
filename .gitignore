@@ -1,0 +1,14 @@
+# Flutter build output
+app/build/
+app/.dart_tool/
+
+# Development server secrets
+server/dev/.secrets
+
+# Signing keys
+*.jks
+*.keystore
+key.properties
+
+# Local working files
+.superpowers/
