@@ -590,6 +590,16 @@ class _SdkClient extends matrix.Client {
       getRoomById(matrix.RoomId(roomId))?.encryptionAlgorithm ==
       matrix.AlgorithmTypes.megolmV1AesSha2;
 
+  /// Sending waits for [userDeviceKeysLoading], which the SDK only sets at the
+  /// start. While it fetches the devices of someone new, it takes them to have
+  /// none, and they could never read what is sent in that moment.
+  @override
+  Future<void> updateUserDeviceKeys({Set<String>? additionalUsers}) {
+    final update = super.updateUserDeviceKeys(additionalUsers: additionalUsers);
+    userDeviceKeysLoading = Future.wait([?userDeviceKeysLoading, update]);
+    return update;
+  }
+
   /// The SDK reports what it is about to send as a sync of its own. A file has
   /// to be refused here: it is uploaded, readable, before its message is sent.
   @override

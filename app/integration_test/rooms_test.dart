@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:integration_test/integration_test.dart';
 import 'package:matrix/matrix.dart' as matrix;
+import 'package:novrin_talk/core/group_state.dart';
 import 'package:novrin_talk/core/rooms.dart';
 
 import 'support/harness.dart';
@@ -35,7 +36,7 @@ class Person {
 
   Future<void> joined(String id) => waitFor(
     () => room(id)?.membership == matrix.Membership.join,
-    what: '$user to join',
+    what: '${user.name} to join',
   );
 
   Future<Map<String, Object?>> state(String id, String type) =>
@@ -76,8 +77,8 @@ void main() {
       invite: [b.id, c.id],
     );
     for (final id in [direct, group]) {
-      await b.joined(id);
       expect(a.room(id)!.encrypted, isTrue);
+      await b.joined(id);
       expect((await b.state(id, 'm.room.encryption'))['algorithm'], megolm);
       expect(
         (await b.state(id, 'm.room.history_visibility'))['history_visibility'],
@@ -290,6 +291,12 @@ void main() {
     await a.rooms.setAdmin(id, b.id, true);
     await a.rooms.leaveGroup(id);
     await waitFor(() => a.chat(id) == null, what: 'the row to go');
+    // The creator has power for good, also after coming back.
+    await b.rooms.invite(id, a.id);
+    await a.joined(id);
+    final back = await b.rooms.members(id).first;
+    expect(back.singleWhere((member) => member.userId == a.id).isAdmin, isTrue);
+    await a.rooms.leaveGroup(id);
     await expectLater(
       b.rooms.setAdmin(id, b.id, false),
       throwsA(isA<LastAdmin>()),
@@ -299,7 +306,121 @@ void main() {
     expect(b.room(id), isNull);
   });
 
-  test('two admins changing the levels at once both succeed', () async {
+  test(
+    'leaving a group nobody has joined takes its invitations back',
+    () async {
+      final [a] = await people(1);
+      // Without the app's code, so nothing accepts the invitation.
+      final [guest] = await createUsers(1);
+      final id = await a.rooms.createGroup(
+        name: 'Family',
+        invite: [guest.client.userId!],
+      );
+      matrix.Room? invitation() =>
+          guest.client.raw.getRoomById(matrix.RoomId(id));
+      await waitFor(() => invitation() != null, what: 'the invitation');
+      await a.rooms.leaveGroup(id);
+      await waitFor(() => invitation() == null, what: 'it to be taken back');
+    },
+  );
+
+  test('the last two admins cannot both leave at once', () async {
+    final [a, b, c] = await people(3);
+    for (var round = 0; round < 3; round++) {
+      final id = await a.rooms.createGroup(
+        name: 'Family',
+        invite: [b.id, c.id],
+      );
+      await b.joined(id);
+      await c.joined(id);
+      await a.rooms.setAdmin(id, b.id, true);
+      // The creator demoting or leaving, and the other admin leaving.
+      Future<Object?> outcome(Future<void> leaving) =>
+          leaving.then<Object?>((_) => null, onError: (Object e) => e);
+      final outcomes = await Future.wait([
+        outcome(a.rooms.leaveGroup(id)),
+        outcome(
+          round.isEven
+              ? b.rooms.leaveGroup(id)
+              : b.rooms.setAdmin(id, b.id, false),
+        ),
+      ]);
+      expect(
+        outcomes.nonNulls,
+        everyElement(anyOf(isA<AdminsChangedMeanwhile>(), isA<LastAdmin>())),
+      );
+      final state = await c.raw.getRoomState(matrix.RoomId(id));
+      final group = GroupState(state);
+      expect(group.joined.where(group.isAdmin), isNotEmpty);
+    }
+  });
+
+  test('someone who joins later reads what was sent since the invitation, '
+      'and nothing older', () async {
+    final [a, b] = await people(2);
+    final [late] = await createUsers(1);
+    final id = await a.rooms.createGroup(name: 'Family', invite: [b.id]);
+    await b.joined(id);
+    await a.say(id, 'before');
+    await waitFor(
+      () => b.chat(id)?.lastMessagePreview == 'before',
+      what: 'the first message',
+    );
+    final before = a.room(id)!.lastEvent!.eventId;
+
+    await a.rooms.invite(id, late.client.userId!);
+    await a.say(id, 'between');
+    // Now their phone is on.
+    final c = Person(late);
+    await c.joined(id);
+    await a.say(id, 'after');
+    await waitFor(
+      () => c.chat(id)?.lastMessagePreview == 'after',
+      what: 'the last message',
+    );
+    final timeline = await c.room(id)!.getTimeline();
+    while (timeline.canRequestHistory) {
+      await timeline.requestHistory();
+    }
+    final bodies = timeline.events.map((event) => event.body).toList();
+    expect(bodies, containsAll(['after', 'between']));
+    expect(bodies, isNot(contains('before')));
+    // Not even its ciphertext.
+    expect(
+      timeline.events.map((event) => event.eventId as String),
+      isNot(contains(before as String)),
+    );
+    await expectLater(
+      c.raw.getOneRoomEvent(matrix.RoomId(id), before),
+      throwsA(isA<matrix.MatrixException>()),
+    );
+  });
+
+  test('chats created from both sides at once end up as one', () async {
+    final [a, b] = await people(2);
+    await Future.wait([
+      a.rooms.startDirectChat(b.id),
+      b.rooms.startDirectChat(a.id),
+    ]);
+    await waitFor(
+      () => [a, b].every(
+        (person) =>
+            person.raw.rooms.length == a.raw.rooms.length &&
+            person.raw.rooms.every(
+              (room) =>
+                  room.membership == matrix.Membership.join &&
+                  room.summary.mJoinedMemberCount == 2,
+            ),
+      ),
+      what: 'both to be in the same rooms',
+    );
+    expect(
+      await a.rooms.startDirectChat(b.id),
+      await b.rooms.startDirectChat(a.id),
+    );
+  });
+
+  test('two admins changing roles at once lose nothing', () async {
     final [a, b, c, d] = await people(4);
     final id = await a.rooms.createGroup(
       name: 'Family',
@@ -309,12 +430,23 @@ void main() {
       await person.joined(id);
     }
     await a.rooms.setAdmin(id, b.id, true);
-    await Future.wait([
-      a.rooms.setAdmin(id, c.id, true),
-      b.rooms.setAdmin(id, d.id, true),
-    ]);
-    final levels = await a.state(id, 'm.room.power_levels');
-    expect(levels['users'], {b.id: 100, c.id: 100, d.id: 100});
+    // Only the creator can demote, so B always promotes.
+    for (final (first, second) in [(c, d), (d, c), (c, d)]) {
+      await Future.wait([
+        a.rooms.setAdmin(id, first.id, true),
+        b.rooms.setAdmin(id, second.id, true),
+      ]);
+      Future<Object?> users() async =>
+          (await a.state(id, 'm.room.power_levels'))['users'];
+      expect(await users(), {b.id: 100, c.id: 100, d.id: 100});
+      await a.rooms.setAdmin(id, second.id, false);
+      await Future.wait([
+        a.rooms.setAdmin(id, first.id, false),
+        b.rooms.setAdmin(id, second.id, true),
+      ]);
+      expect(await users(), {b.id: 100, first.id: 0, second.id: 100});
+      await a.rooms.setAdmin(id, second.id, false);
+    }
   });
 
   test('the list is sorted, counts unread messages and shows no more than '
@@ -353,6 +485,61 @@ void main() {
     await waitFor(
       () => b.chat(group)!.title == 'Everyone',
       what: 'the new name',
+    );
+
+    final said = await a.rooms.encryptedRoom(direct).sendTextEvent('four');
+    await waitFor(
+      () =>
+          b.chats.first.roomId == direct &&
+          b.chat(direct)!.lastMessagePreview == 'four',
+      what: 'the other chat to move back up',
+    );
+    await a.room(direct)!.redactEvent(matrix.EventId(said!));
+    await waitFor(
+      () => b.chat(direct)!.lastMessageKind == PreviewKind.deleted,
+      what: 'the deletion',
+    );
+  });
+
+  test('a message whose key comes later appears in the list then', () async {
+    final [a, b] = await people(2);
+    final id = await a.rooms.startDirectChat(b.id);
+    await b.joined(id);
+    await a.room(id)!.requestParticipants();
+    await a.raw.updateUserDeviceKeys(additionalUsers: {matrix.UserId(b.id)});
+    // Blocked devices don't get the key.
+    for (final device in a.raw.userDeviceKeys[b.id]!.deviceKeys.values) {
+      await device.setBlocked(true);
+    }
+    await a.say(id, 'late');
+    await waitFor(
+      () => b.chat(id)?.lastMessageKind == PreviewKind.undecryptable,
+      what: 'the message without its key',
+    );
+    expect(b.chat(id)!.lastMessagePreview, isNot(contains('late')));
+
+    final roomId = matrix.RoomId(id);
+    final content = b.room(id)!.lastEvent!.content;
+    final sessionId = content['session_id']! as String;
+    final session = (await a.raw.encryption!.keyManager.loadInboundGroupSession(
+      roomId,
+      sessionId,
+    ))!;
+    await b.raw.encryption!.keyManager.setInboundGroupSession(
+      roomId,
+      sessionId,
+      content['sender_key']! as String,
+      {
+        'algorithm': megolm,
+        'room_id': id,
+        'session_id': sessionId,
+        'session_key': session.inboundGroupSession!.exportAtFirstKnownIndex(),
+      },
+      forwarded: true,
+    );
+    await waitFor(
+      () => b.chat(id)?.lastMessagePreview == 'late',
+      what: 'the message in the list',
     );
   });
 
